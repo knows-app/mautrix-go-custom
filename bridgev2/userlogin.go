@@ -45,6 +45,9 @@ type UserLogin struct {
 	knowsOverflow knowsLoginOverflow
 	// Knows: set once a contact list was answered (contacts.first_answer_ms).
 	knowsContactsAnswered atomic.Bool
+
+	deleted          atomic.Bool
+	portalCreateLock sync.RWMutex
 }
 
 var ErrorOnUserLoginLoadFail = false
@@ -356,18 +359,21 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 	if ul.BridgeState == nil {
 		return
 	}
+	ul.deleted.Store(true)
 	if opts.LogoutRemote {
 		ul.Client.LogoutRemote(ctx)
 	}
 	ul.Disconnect()
 	var portals []*database.UserPortal
 	var err error
+	ul.portalCreateLock.Lock()
 	if cleanupRooms {
 		portals, err = ul.Bridge.DB.UserPortal.GetAllForLogin(ctx, ul.UserLogin)
 		if err != nil {
 			ul.Log.Err(err).Msg("Failed to get user portals")
 		}
 	}
+	ul.portalCreateLock.Unlock()
 	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.ID)
 	if err != nil {
 		ul.Log.Err(err).Msg("Failed to delete user login")
@@ -400,6 +406,8 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 }
 
 func (ul *UserLogin) deleteSpace(ctx context.Context) {
+	ul.spaceCreateLock.Lock()
+	defer ul.spaceCreateLock.Unlock()
 	if ul.SpaceRoom == "" {
 		return
 	}

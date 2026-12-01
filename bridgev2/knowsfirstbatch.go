@@ -245,9 +245,8 @@ func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, 
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to send first batch of forward backfill")
 		reportBackfillFailure(ctx, "forward_send", err)
 		return time.Time{}, true, nil
-	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(resp.Messages[0].Timestamp) &&
-		!portal.isPastUnreadThreshold(resp.Messages) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+	} else {
+		portal.markBackfillReadUpTo(ctx, source, resp)
 	}
 	return resp.Messages[0].Timestamp, more, resp.CompleteCallback
 }
@@ -308,9 +307,9 @@ func (portal *Portal) knowsDoRestOfHistory(ctx context.Context, source *UserLogi
 	if err != nil {
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to send the rest of the initial history")
 		reportBackfillFailure(ctx, "forward_send", err)
-	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(messages[0].Timestamp) &&
-		!portal.isPastUnreadThreshold(messages) && (oldest.IsZero() || resp.ReadUpTo.Before(oldest)) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+	} else if oldest.IsZero() || resp.ReadUpTo.Before(oldest) {
+		resp.Messages = messages
+		portal.markBackfillReadUpTo(ctx, source, resp)
 	}
 }
 
