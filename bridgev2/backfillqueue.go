@@ -108,8 +108,7 @@ func (br *Bridge) RunBackfillQueue() {
 		log.Warn().Msg("Backfill queue is enabled in config, but Matrix server doesn't support batch sending")
 		return
 	}
-	ctx, cancel := context.WithCancel(log.WithContext(context.Background()))
-	br.stopBackfillQueue.Clear()
+	ctx, cancel := context.WithCancel(log.WithContext(br.BackgroundCtx))
 	stopChan := br.stopBackfillQueue.GetChan()
 	go func() {
 		<-stopChan
@@ -122,15 +121,17 @@ func (br *Bridge) RunBackfillQueue() {
 	var knowsNextDue time.Time
 	for {
 		nextDelay := batchDelay
-		if knowsIdleBackoff {
+		if knowsIdleBackoff && len(br.manualBackfills) == 0 {
 			nextDelay = knowsBackfillQueueDelay(batchDelay, noTasksFoundCount, knowsNextDue, time.Now())
-		} else if noTasksFoundCount > 0 {
+		} else if !knowsIdleBackoff && noTasksFoundCount > 0 && len(br.manualBackfills) == 0 {
 			extraDelay := batchDelay * time.Duration(noTasksFoundCount)
 			nextDelay += min(BackfillQueueMaxEmptyBackoff, extraDelay)
 		}
+		wokenUp := false
 		select {
 		case <-br.wakeupBackfillQueue:
 			noTasksFoundCount = 0
+			wokenUp = true
 		case <-stopChan:
 			log.Info().Msg("Stopping backfill queue")
 			br.flushManualBackfillQueue()
@@ -153,11 +154,15 @@ func (br *Bridge) RunBackfillQueue() {
 			} else if knowsIdleBackoff {
 				// Knows: an empty queue waits for its next due task or a wakeup instead of reading
 				// the table again every batch_delay.
-				noTasksFoundCount++
+				if !wokenUp {
+					noTasksFoundCount++
+				}
 				knowsNextDue, err = br.DB.BackfillTask.GetNextDispatchMinTS(ctx)
 				if err != nil {
 					log.Err(err).Msg("Failed to get next backfill queue due time")
 				}
+			} else if !wokenUp {
+				noTasksFoundCount++
 			}
 		}
 	}
@@ -218,6 +223,12 @@ func (mt *ManualBackfill) Do(ctx context.Context) {
 			mt.Portal.nextBackfillDoneCallback = nil
 		}
 	}()
+	if mt.Portal.backgroundCtx.Err() != nil {
+		log.Debug().Msg("Skipping manual backfill as the portal was deleted")
+		completed = true
+		err = ErrPortalIsDeleted
+		return
+	}
 	var task *database.BackfillTask
 	var dispatched bool
 	updateTask := false
@@ -392,6 +403,10 @@ func (br *Bridge) getPortalAndDoBackfillTask(ctx context.Context, task *database
 		portal.backfillLock.Lock()
 	}
 	defer portal.backfillLock.Unlock()
+	if portal.backgroundCtx.Err() != nil {
+		log.Debug().Msg("Portal was deleted before backfill task started")
+		return false, nil
+	}
 	return portal.knowsDoBackfillTask(ctx, login, task, nil)
 }
 
