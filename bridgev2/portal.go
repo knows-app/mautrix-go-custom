@@ -842,7 +842,7 @@ func (portal *Portal) handleMatrixEvent(ctx context.Context, sender *User, evt *
 		login, userPortal, err = portal.FindPreferredLogin(ctx, sender, true)
 	}
 	if err != nil {
-		log.Err(err).Msg("Failed to get user login to handle Matrix event")
+		knowsLogNoLoginForMatrixEvent(log, err) // Knows: not logged in is a warning, see knowsnologinlog.go
 		if errors.Is(err, ErrNotLoggedIn) {
 			shouldSendNotice := evt.Type == event.EventMessage && evt.Content.AsMessage().MsgType != event.MsgNotice
 			msg := fmt.Sprintf("You're %s", err)
