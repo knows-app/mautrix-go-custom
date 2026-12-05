@@ -247,7 +247,7 @@ func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, 
 		return time.Time{}, true, nil
 	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(resp.Messages[0].Timestamp) &&
 		!portal.isPastUnreadThreshold(resp.Messages) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+		portal.knowsMarkReadUpTo(ctx, source, resp.ReadUpTo)
 	}
 	return resp.Messages[0].Timestamp, more, resp.CompleteCallback
 }
@@ -310,7 +310,7 @@ func (portal *Portal) knowsDoRestOfHistory(ctx context.Context, source *UserLogi
 		reportBackfillFailure(ctx, "forward_send", err)
 	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(messages[0].Timestamp) &&
 		!portal.isPastUnreadThreshold(messages) && (oldest.IsZero() || resp.ReadUpTo.Before(oldest)) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+		portal.knowsMarkReadUpTo(ctx, source, resp.ReadUpTo)
 	}
 }
 
