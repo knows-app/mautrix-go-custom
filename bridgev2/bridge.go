@@ -181,11 +181,15 @@ func (br *Bridge) RunOnce(ctx context.Context, loginID networkid.UserLoginID, pa
 	}
 }
 
+func (br *Bridge) SetBackgroundCtx(ctx context.Context) {
+	br.BackgroundCtx, br.cancelBackgroundCtx = context.WithCancel(ctx)
+}
+
 func (br *Bridge) StartConnectors(ctx context.Context) error {
 	br.Log.Info().Msg("Starting bridge")
 	br.stopping.Store(false)
 	if br.BackgroundCtx == nil || br.BackgroundCtx.Err() != nil {
-		br.BackgroundCtx, br.cancelBackgroundCtx = context.WithCancel(context.Background())
+		br.SetBackgroundCtx(context.Background())
 		br.BackgroundCtx = br.Log.WithContext(br.BackgroundCtx)
 	}
 
@@ -205,6 +209,11 @@ func (br *Bridge) StartConnectors(ctx context.Context) error {
 		br.didSplitPortals = didSplitPortals
 		if postMigrate != nil {
 			defer postMigrate()
+		}
+	}
+	if br.Config.Proxy.IsConfigured() {
+		if _, ok := br.Network.(ProxyingNetwork); !ok {
+			return ErrProxyNotSupported
 		}
 	}
 	br.Log.Info().Msg("Starting Matrix connector")
@@ -455,6 +464,7 @@ func (br *Bridge) StartLoginsForUsers(ctx context.Context, users []*User) {
 		br.SendGlobalBridgeState(ctx, status.BridgeState{StateEvent: status.StateUnconfigured})
 	}
 	if !br.Background {
+		br.stopBackfillQueue.Clear()
 		go br.RunBackfillQueue()
 	}
 

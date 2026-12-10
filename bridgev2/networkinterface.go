@@ -8,7 +8,7 @@ package bridgev2
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"strings"
 	"time"
@@ -311,6 +311,16 @@ type ConfigValidatingNetwork interface {
 	ValidateConfig() error
 }
 
+// ProxyingNetwork is an optional interface that network connectors implement if they route remote
+// network connections through the proxy returned by [Bridge.GetProxy].
+//
+// The bridge refuses to start if a proxy is configured and the network connector doesn't implement this,
+// so that traffic isn't silently sent without the proxy.
+type ProxyingNetwork interface {
+	NetworkConnector
+	SupportsProxy()
+}
+
 // MaxFileSizeingNetwork is an optional interface that network connectors can implement
 // to find out the maximum file size that can be uploaded to Matrix.
 //
@@ -411,6 +421,8 @@ type NetworkGeneralCapabilities struct {
 	// If set, HandleMatrixTyping is called again at this interval for users who are still typing.
 	// This should be set for networks where typing notifications expire unless they're repeated.
 	TypingRepeatInterval time.Duration
+	// Should Matrix redactions of a single message part delete all parts of that message?
+	DeleteAllParts bool
 }
 
 // NetworkAPI is an interface representing a remote network client for a single user login.
@@ -466,7 +478,7 @@ type NetworkAPIWithUserID interface {
 
 type ConnectBackgroundParams struct {
 	// RawData is the raw data in the push that triggered the background connection.
-	RawData json.RawMessage
+	RawData jsontext.Value
 	// ExtraData is the data returned by [PushParsingNetwork.ParsePushNotification].
 	// It's only present for native pushes. Relayed pushes will only have the raw data.
 	ExtraData any
@@ -601,12 +613,16 @@ type FetchMessagesResponse struct {
 	// This field is required. If it is false, FetchMessages will not be called again.
 	HasMore bool
 	// Whether the batch contains new messages rather than old ones.
-	// Cursor, HasMore and the progress fields will be ignored when this is present.
+	// Cursor, HasMore and the progress fields will be ignored when this is present,
+	// unless UpdateBackfillTask is set on an initial backfill (FetchMessagesParams.AnchorMessage == nil).
 	Forward bool
+	// When set on an initial forward backfill (Forward == true and FetchMessagesParams.AnchorMessage == nil),
+	// Cursor and HasMore are applied to the portal's backwards backfill task.
+	UpdateBackfillTask bool
 	// When sending forward backfill (or the first batch in a room), this field can be set
 	// to mark the messages as read immediately after backfilling.
 	MarkRead bool
-	// When sending forward backfill without MarkRead, this field can be set to mark messages
+	// When sending forward backfill (or the first batch in a room) without MarkRead, this field can be set to mark messages
 	// up to this timestamp as read after backfilling.
 	ReadUpTo time.Time
 
@@ -867,7 +883,7 @@ type CreateChatResponse struct {
 type CreateChatFailedParticipant struct {
 	Reason          string         `json:"reason"`
 	InviteEventType string         `json:"invite_event_type,omitempty"`
-	InviteContent   *event.Content `json:"invite_content,omitempty"`
+	InviteContent   *event.Content `json:"invite_content,omitzero"`
 
 	UserMXID   id.UserID `json:"user_mxid,omitempty"`
 	DMRoomMXID id.RoomID `json:"dm_room_mxid,omitempty"`
@@ -972,7 +988,7 @@ type GroupFieldCapability struct {
 	MaxLength int `json:"max_length,omitzero"`
 
 	// Only for the disappear field: allowed disappearing settings
-	DisappearSettings *event.DisappearingTimerCapability `json:"settings,omitempty"`
+	DisappearSettings *event.DisappearingTimerCapability `json:"settings,omitzero"`
 
 	// This can be used to tell provisionutil not to call ValidateUserID on each participant.
 	// It only meant to allow hacks where ResolveIdentifier returns a fake ID that isn't actually valid for MXIDs.
@@ -985,12 +1001,12 @@ type GroupCreateParams struct {
 	Username string `json:"username,omitempty"`
 	// Clients may also provide MXIDs here, but provisionutil will normalize them, so bridges only need to handle network IDs
 	Participants []networkid.UserID   `json:"participants,omitempty"`
-	Parent       *networkid.PortalKey `json:"parent,omitempty"`
+	Parent       *networkid.PortalKey `json:"parent,omitzero"`
 
-	Name      *event.RoomNameEventContent    `json:"name,omitempty"`
-	Avatar    *event.RoomAvatarEventContent  `json:"avatar,omitempty"`
-	Topic     *event.TopicEventContent       `json:"topic,omitempty"`
-	Disappear *event.BeeperDisappearingTimer `json:"disappear,omitempty"`
+	Name      *event.RoomNameEventContent    `json:"name,omitzero"`
+	Avatar    *event.RoomAvatarEventContent  `json:"avatar,omitzero"`
+	Topic     *event.TopicEventContent       `json:"topic,omitzero"`
+	Disappear *event.BeeperDisappearingTimer `json:"disappear,omitzero"`
 
 	// An existing room ID to bridge to. If unset, a new room will be created.
 	RoomID id.RoomID `json:"room_id,omitempty"`
@@ -1040,8 +1056,8 @@ type MatrixMembershipResult struct {
 }
 
 type ProfileUpdateParams struct {
-	Name   *string              `json:"name,omitempty"`
-	Avatar *id.ContentURIString `json:"avatar,omitempty"`
+	Name   *string              `json:"name,omitzero"`
+	Avatar *id.ContentURIString `json:"avatar,omitzero"`
 }
 
 type ProfileUpdatingNetworkAPI interface {
@@ -1129,8 +1145,8 @@ type WebPushConfig struct {
 }
 
 type FCMPushConfig struct {
-	SenderID  string          `json:"sender_id"`
-	LegacyIID json.RawMessage `json:"legacy_iid,omitempty"`
+	SenderID  string         `json:"sender_id"`
+	LegacyIID jsontext.Value `json:"legacy_iid,omitempty"`
 }
 
 type APNsPushConfig struct {
@@ -1138,9 +1154,9 @@ type APNsPushConfig struct {
 }
 
 type PushConfig struct {
-	Web  *WebPushConfig  `json:"web,omitempty"`
-	FCM  *FCMPushConfig  `json:"fcm,omitempty"`
-	APNs *APNsPushConfig `json:"apns,omitempty"`
+	Web  *WebPushConfig  `json:"web,omitzero"`
+	FCM  *FCMPushConfig  `json:"fcm,omitzero"`
+	APNs *APNsPushConfig `json:"apns,omitzero"`
 	// If Native is true, it means the network supports registering for pushes
 	// that are delivered directly to the app without the use of a push relay.
 	Native bool `json:"native,omitzero"`
@@ -1173,7 +1189,7 @@ type PushParsingNetwork interface {
 
 	// ParsePushNotification is called when a native push is received.
 	// It must return the corresponding user login ID to wake up, plus optionally data to pass to the wakeup call.
-	ParsePushNotification(ctx context.Context, data json.RawMessage) (networkid.UserLoginID, any, error)
+	ParsePushNotification(ctx context.Context, data jsontext.Value) (networkid.UserLoginID, any, error)
 }
 
 type ImportedImagePack struct {
@@ -1201,7 +1217,7 @@ type ResolvedMedia struct {
 type MediaResolvingNetworkAPI interface {
 	NetworkAPI
 
-	ResolveMedia(ctx context.Context, portal *Portal, msg *database.Message, unresolvedMedia json.RawMessage) (*ResolvedMedia, error)
+	ResolveMedia(ctx context.Context, portal *Portal, msg *database.Message, unresolvedMedia jsontext.Value) (*ResolvedMedia, error)
 }
 
 type RemoteEventType int
@@ -1303,6 +1319,11 @@ type RemotePreHandlerWithResult interface {
 type RemotePostHandler interface {
 	RemoteEvent
 	PostHandle(ctx context.Context, portal *Portal)
+}
+
+type RemotePostHandlerWithResult interface {
+	RemoteEvent
+	PostHandleWithResult(ctx context.Context, portal *Portal, res EventHandlingResult) EventHandlingResult
 }
 
 type RemoteChatInfoChange interface {
