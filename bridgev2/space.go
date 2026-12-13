@@ -24,8 +24,16 @@ func (ul *UserLogin) MarkInPortal(ctx context.Context, portal *Portal) {
 	if ul.inPortalCache.Has(portal.PortalKey) {
 		return
 	}
+	// Knows: a deleted portal (or a stopping bridge) cancels the event's ctx; it needs no user portal row.
+	if portal.backgroundCtx.Err() != nil {
+		return
+	}
 	userPortal, err := ul.Bridge.DB.UserPortal.GetOrCreate(ctx, ul.UserLogin, portal.PortalKey)
 	if err != nil {
+		if portal.backgroundCtx.Err() != nil {
+			zerolog.Ctx(ctx).Debug().Err(err).Msg("Portal was deleted while ensuring user portal row exists")
+			return
+		}
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to ensure user portal row exists")
 		return
 	}
