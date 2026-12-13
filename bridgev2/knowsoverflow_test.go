@@ -29,6 +29,8 @@ func knowsQueuePortal(t *testing.T, id string, buffer int, overflow bool) *Porta
 		RoomCreated:     exsync.NewEvent(),
 		events:          make(chan portalEvent, buffer),
 		knowsOverflowOn: overflow,
+		// The test reads portal.events itself: queueEvent must not start a real event loop on this stub.
+		eventLoopRunning: true,
 	}
 	portal.backgroundCtx, portal.cancelBackground = context.WithCancel(context.Background())
 	portal.deleted = portal.backgroundCtx.Done()
