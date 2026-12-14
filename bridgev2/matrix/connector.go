@@ -24,6 +24,7 @@ import (
 	"go.mau.fi/util/dbutil"
 	_ "go.mau.fi/util/dbutil/litestream"
 	"go.mau.fi/util/exbytes"
+	"go.mau.fi/util/exos"
 	"go.mau.fi/util/exsync"
 	"go.mau.fi/util/random"
 	"golang.org/x/sync/semaphore"
@@ -76,17 +77,21 @@ type Connector struct {
 
 	doublePuppetIntents *exsync.Map[id.UserID, *appservice.IntentAPI]
 
+	messageStatusQueues     map[id.EventID]*exsync.Queue[messageStatusRequest]
+	messageStatusQueuesLock sync.Mutex
+
 	deterministicEventIDServer string
 	BridgeStateVersion         any
 
 	MediaConfig             mautrix.RespMediaConfig
 	SpecVersions            *mautrix.RespVersions
-	SpecCaps                *mautrix.RespCapabilities
+	SpecCaps                *mautrix.Capabilities
 	specCapsLock            sync.Mutex
 	Capabilities            *bridgev2.MatrixCapabilities
 	IgnoreUnsupportedServer bool
 	MaxDownloadSize         int64
 	MaxMemoryDownloadSize   int64
+	CreateTemp              exos.CreateTempFunc
 
 	EventProcessor *appservice.EventProcessor
 
@@ -128,8 +133,10 @@ func NewConnector(cfg *bridgeconfig.Config) *Connector {
 		c.MaxMemoryDownloadSize = cfg.Matrix.MaxDownloadSize
 	}
 	c.uploadSema = semaphore.NewWeighted(c.MediaConfig.UploadSize + 1)
+	c.CreateTemp = exos.CreateTemp
 	c.Capabilities = &bridgev2.MatrixCapabilities{}
 	c.doublePuppetIntents = exsync.NewMap[id.UserID, *appservice.IntentAPI]()
+	c.messageStatusQueues = make(map[id.EventID]*exsync.Queue[messageStatusRequest])
 	return c
 }
 
@@ -444,6 +451,9 @@ func (br *Connector) ensureConnection(ctx context.Context) error {
 	if br.Config.Homeserver.Software == bridgeconfig.SoftwareHungry && !br.SpecVersions.Supports(mautrix.BeeperFeatureHungry) {
 		br.Log.WithLevel(zerolog.FatalLevel).Msg("The config claims the homeserver is hungryserv, but the /versions response didn't confirm it")
 		return ExitError{18}
+	} else if br.Config.Backfill.Queue.AnyEnabled() && !br.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
+		br.Log.WithLevel(zerolog.FatalLevel).Msg("Backfill queue is enabled in the config, but the homeserver doesn't support it")
+		return ExitError{18}
 	} else if !br.SpecVersions.ContainsGreaterOrEqual(MinSpecVersion) {
 		br.Log.WithLevel(unsupportedServerLogLevel).
 			Stringer("server_supports", br.SpecVersions.GetLatest()).
@@ -476,7 +486,7 @@ func (br *Connector) ensureConnection(ctx context.Context) error {
 	return nil
 }
 
-func (br *Connector) fetchCapabilities(ctx context.Context) *mautrix.RespCapabilities {
+func (br *Connector) fetchCapabilities(ctx context.Context) *mautrix.Capabilities {
 	br.specCapsLock.Lock()
 	defer br.specCapsLock.Unlock()
 	if br.SpecCaps != nil {
@@ -487,8 +497,8 @@ func (br *Connector) fetchCapabilities(ctx context.Context) *mautrix.RespCapabil
 		br.Log.Err(err).Msg("Failed to fetch capabilities from homeserver")
 		return nil
 	}
-	br.SpecCaps = caps
-	return caps
+	br.SpecCaps = caps.Capabilities
+	return caps.Capabilities
 }
 
 func (br *Connector) fetchMediaConfig(ctx context.Context) {
@@ -569,8 +579,44 @@ func (br *Connector) SendBridgeStatus(ctx context.Context, state *status.BridgeS
 	}
 }
 
+type messageStatusRequest struct {
+	ctx context.Context
+	ms  *bridgev2.MessageStatus
+	evt *bridgev2.MessageStatusEventInfo
+}
+
 func (br *Connector) SendMessageStatus(ctx context.Context, ms *bridgev2.MessageStatus, evt *bridgev2.MessageStatusEventInfo) {
-	go br.internalSendMessageStatus(ctx, ms, evt, "")
+	if evt.EventType.IsEphemeral() || evt.SourceEventID == "" {
+		return
+	}
+	br.messageStatusQueuesLock.Lock()
+	queue, running := br.messageStatusQueues[evt.SourceEventID]
+	if !running {
+		queue = exsync.NewQueue[messageStatusRequest]()
+		br.messageStatusQueues[evt.SourceEventID] = queue
+	}
+	queue.Push(messageStatusRequest{ctx: ctx, ms: ms, evt: evt})
+	br.messageStatusQueuesLock.Unlock()
+	if !running {
+		go br.sendQueuedMessageStatuses(evt.SourceEventID, queue)
+	}
+}
+
+func (br *Connector) sendQueuedMessageStatuses(eventID id.EventID, queue *exsync.Queue[messageStatusRequest]) {
+	for {
+		req, ok := queue.Pop()
+		if !ok {
+			br.messageStatusQueuesLock.Lock()
+			if queue.Len() > 0 {
+				br.messageStatusQueuesLock.Unlock()
+				continue
+			}
+			delete(br.messageStatusQueues, eventID)
+			br.messageStatusQueuesLock.Unlock()
+			return
+		}
+		br.internalSendMessageStatus(req.ctx, req.ms, req.evt, "")
+	}
 }
 
 func (br *Connector) internalSendMessageStatus(ctx context.Context, ms *bridgev2.MessageStatus, evt *bridgev2.MessageStatusEventInfo, editEvent id.EventID) id.EventID {
@@ -841,5 +887,5 @@ func (br *Connector) HandleNewlyBridgedRoom(ctx context.Context, roomID id.RoomI
 }
 
 func (br *Connector) GetURLPreview(ctx context.Context, url string) (*event.LinkPreview, error) {
-	return br.Bot.GetURLPreview(ctx, url)
+	return br.Bot.GetURLPreview(ctx, url, false)
 }
