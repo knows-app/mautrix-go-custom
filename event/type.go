@@ -7,7 +7,8 @@
 package event
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 
@@ -130,7 +131,7 @@ func (et *Type) GuessClass() TypeClass {
 		CallInvite.Type, CallCandidates.Type, CallAnswer.Type, CallReject.Type, CallSelectAnswer.Type,
 		CallNegotiate.Type, CallHangup.Type, BeeperMessageStatus.Type, EventUnstablePollStart.Type, EventUnstablePollResponse.Type,
 		EventUnstablePollEnd.Type, BeeperTranscription.Type, BeeperViewLimitedMediaUpdate.Type,
-		BeeperDeleteChat.Type, BeeperBlockUser.Type, BeeperAcceptMessageRequest.Type:
+		BeeperDeleteChat.Type, BeeperBlockUser.Type, BeeperAcceptMessageRequest.Type, EventBotCommandInvocation.Type:
 		return MessageEventType
 	case ToDeviceRoomKey.Type, ToDeviceRoomKeyRequest.Type, ToDeviceForwardedRoomKey.Type, ToDeviceRoomKeyWithheld.Type,
 		ToDeviceBeeperRoomKeyAck.Type, ToDeviceBeeperStreamSubscribe.Type, ToDeviceBeeperStreamUpdate.Type:
@@ -140,8 +141,8 @@ func (et *Type) GuessClass() TypeClass {
 	}
 }
 
-func (et *Type) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &et.Type)
+func (et *Type) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	err := json.UnmarshalDecode(dec, &et.Type)
 	if err != nil {
 		return err
 	}
@@ -149,8 +150,8 @@ func (et *Type) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (et *Type) MarshalJSON() ([]byte, error) {
-	return json.Marshal(&et.Type)
+func (et Type) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return enc.WriteToken(jsontext.String(et.Type))
 }
 
 func (et *Type) UnmarshalText(data []byte) error {
@@ -252,6 +253,8 @@ var (
 	EventUnstablePollStart    = Type{Type: "org.matrix.msc3381.poll.start", Class: MessageEventType}
 	EventUnstablePollResponse = Type{Type: "org.matrix.msc3381.poll.response", Class: MessageEventType}
 	EventUnstablePollEnd      = Type{Type: "org.matrix.msc3381.poll.end", Class: MessageEventType}
+
+	EventBotCommandInvocation = Type{Type: "org.matrix.msc4391.command_invocation", Class: MessageEventType}
 )
 
 // Ephemeral events
@@ -272,6 +275,7 @@ var (
 	AccountDataBeeperMute         = Type{"com.beeper.mute", AccountDataEventType}
 	AccountDataSpaceOrder         = Type{"org.matrix.msc3230.space_order", AccountDataEventType}
 	AccountDataPerMessageProfiles = Type{"fi.mau.msc4461.per_message_profiles.v3", AccountDataEventType}
+	AccountDataProfileAnnotations = Type{"dev.zirco.msc4441.profile_annotations", AccountDataEventType}
 
 	AccountDataImagePackRooms         = Type{"m.image_pack.rooms", AccountDataEventType}
 	AccountDataUnstableImagePackRooms = Type{"im.ponies.emote_rooms", AccountDataEventType}
