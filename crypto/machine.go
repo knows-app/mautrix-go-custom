@@ -93,9 +93,11 @@ type OlmMachine struct {
 
 	CrossSigningKeys    *CrossSigningKeysCache
 	crossSigningPubkeys *CrossSigningPublicKeysCache
+	crossSigningLock    sync.Mutex
 
-	crossSigningPubkeysFetched bool
-	ownDeviceKeysCache         atomic.Pointer[mautrix.DeviceKeys]
+	crossSigningPubkeysFetched    bool
+	ownCrossSigningPublishCounter atomic.Uint64
+	ownDeviceKeysCache            atomic.Pointer[mautrix.DeviceKeys]
 
 	DeleteOutboundKeysOnAck      bool
 	DontStoreOutboundKeys        bool
@@ -309,11 +311,14 @@ func (mach *OlmMachine) HandleDeviceLists(ctx context.Context, dl *mautrix.Devic
 }
 
 func (mach *OlmMachine) otkCountIsForCrossSigningKey(otkCount *mautrix.OTKCount) bool {
-	if mach.crossSigningPubkeys == nil || otkCount.UserID != mach.Client.UserID {
+	mach.crossSigningLock.Lock()
+	pubkeys := mach.crossSigningPubkeys
+	mach.crossSigningLock.Unlock()
+	if pubkeys == nil || otkCount.UserID != mach.Client.UserID {
 		return false
 	}
 	switch id.Ed25519(otkCount.DeviceID) {
-	case mach.crossSigningPubkeys.MasterKey, mach.crossSigningPubkeys.UserSigningKey, mach.crossSigningPubkeys.SelfSigningKey:
+	case pubkeys.MasterKey, pubkeys.UserSigningKey, pubkeys.SelfSigningKey:
 		return true
 	}
 	return false
@@ -987,7 +992,7 @@ func (mach *OlmMachine) RepairOneTimeKeys(ctx context.Context) error {
 		} else {
 			log.Debug().Any("claimed_keys", claimed).Msg("Claimed own key")
 			for keyID, key := range claimed {
-				if ok, err = signatures.VerifySignatureJSON(key.RawData, mach.Client.UserID, mach.Client.DeviceID.String(), mach.OwnIdentity().SigningKey); err != nil {
+				if ok, err = signatures.VerifySignatureJSON(&key, mach.Client.UserID, mach.Client.DeviceID.String(), mach.OwnIdentity().SigningKey); err != nil {
 					log.Warn().Err(err).Stringer("key_id", keyID).Msg("Failed to verify signature of claimed key")
 				} else if !ok {
 					claimedInvalidSig++

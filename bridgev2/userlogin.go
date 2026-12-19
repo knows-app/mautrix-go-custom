@@ -39,7 +39,11 @@ type UserLogin struct {
 
 	spaceCreateLock sync.Mutex
 	deleteLock      sync.Mutex
-	disconnectOnce  sync.Once
+	disconnectLock  sync.Mutex
+	disconnected    bool
+
+	deleted          atomic.Bool
+	portalCreateLock sync.RWMutex
 
 	// Knows: the login's in-memory overflow slots (KNOWS_PORTAL_OVERFLOW).
 	knowsOverflow knowsLoginOverflow
@@ -356,18 +360,21 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 	if ul.BridgeState == nil {
 		return
 	}
+	ul.deleted.Store(true)
 	if opts.LogoutRemote {
 		ul.Client.LogoutRemote(ctx)
 	}
 	ul.Disconnect()
 	var portals []*database.UserPortal
 	var err error
+	ul.portalCreateLock.Lock()
 	if cleanupRooms {
 		portals, err = ul.Bridge.DB.UserPortal.GetAllForLogin(ctx, ul.UserLogin)
 		if err != nil {
 			ul.Log.Err(err).Msg("Failed to get user portals")
 		}
 	}
+	ul.portalCreateLock.Unlock()
 	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.ID)
 	if err != nil {
 		ul.Log.Err(err).Msg("Failed to delete user login")
@@ -400,6 +407,8 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 }
 
 func (ul *UserLogin) deleteSpace(ctx context.Context) {
+	ul.spaceCreateLock.Lock()
+	defer ul.spaceCreateLock.Unlock()
 	if ul.SpaceRoom == "" {
 		return
 	}
@@ -436,7 +445,13 @@ func DeleteManyPortals(ctx context.Context, portals []*Portal, errorCallback fun
 	slices.SortFunc(portals, func(a, b *Portal) int {
 		return cmp.Compare(getDepth(b), getDepth(a))
 	})
-	for _, portal := range portals {
+	for i, portal := range portals {
+		if ctx.Err() != nil {
+			zerolog.Ctx(ctx).Warn().Err(ctx.Err()).
+				Int("remaining_portals", len(portals)-i).
+				Msg("Context canceled, stopping portal cleanup")
+			return
+		}
 		err := portal.Delete(ctx)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).
@@ -597,9 +612,13 @@ func (ul *UserLogin) Disconnect() {
 }
 
 func (ul *UserLogin) DisconnectWithTimeout(timeout time.Duration) {
-	ul.disconnectOnce.Do(func() {
-		ul.disconnectInternal(timeout)
-	})
+	ul.disconnectLock.Lock()
+	defer ul.disconnectLock.Unlock()
+	if ul.disconnected {
+		return
+	}
+	ul.disconnected = true
+	ul.disconnectInternal(timeout)
 }
 
 func (ul *UserLogin) disconnectInternal(timeout time.Duration) {
@@ -638,6 +657,8 @@ func (ul *UserLogin) recreateClient(ctx context.Context) error {
 	} else {
 		zerolog.Ctx(ctx).Debug().Msg("Recreated user login client")
 	}
-	ul.disconnectOnce = sync.Once{}
+	ul.disconnectLock.Lock()
+	ul.disconnected = false
+	ul.disconnectLock.Unlock()
 	return nil
 }
