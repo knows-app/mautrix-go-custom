@@ -3230,7 +3230,7 @@ func (portal *Portal) sendConvertedMessage(
 		if save {
 			err := portal.Bridge.DB.Message.Insert(ctx, dbMessage)
 			if err != nil {
-				logContext(log.Err(err)).Str("part_id", string(part.ID)).Msg("Failed to save message part to database")
+				portal.knowsLogPartSaveFailure(ctx, logContext, dbMessage, !part.DontBridge, err)
 				errorList = append(errorList, fmt.Errorf("%w: failed to save message part to database: %w", ErrDatabaseError, err))
 			}
 		}
