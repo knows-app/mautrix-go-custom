@@ -5622,6 +5622,9 @@ func (portal *Portal) createMatrixRoomInLoop(ctx context.Context, source *UserLo
 	portal.roomCreateLock.Lock()
 	portal.cancelRoomCreate.Store(&cancel)
 	defer portal.roomCreateLock.Unlock()
+	// Knows: the cancel function holds ctx, and through it the event that caused the creation with its bundled
+	// history. Kept here, that stayed in memory for as long as the portal did.
+	defer portal.cancelRoomCreate.CompareAndSwap(&cancel, nil)
 	if portal.MXID != "" {
 		if source != nil {
 			source.MarkInPortal(ctx, portal)
