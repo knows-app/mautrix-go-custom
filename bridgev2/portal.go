@@ -3464,10 +3464,7 @@ func (portal *Portal) handleRemoteEdit(ctx context.Context, source *UserLogin, e
 		if !ok {
 			return EventHandlingResultFailed.WithError(ErrFailedToGetIntent)
 		} else if intent.GetMXID() != existing[0].SenderMXID {
-			log.Warn().
-				Stringer("edit_sender_mxid", intent.GetMXID()).
-				Stringer("original_sender_mxid", existing[0].SenderMXID).
-				Msg("Not bridging edit: sender doesn't match original message sender")
+			knowsLogEditSenderMismatch(log, portal, source, evt.GetSender(), intent.GetMXID(), existing[0])
 			return EventHandlingResultIgnored
 		}
 	}
