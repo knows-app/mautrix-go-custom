@@ -136,12 +136,7 @@ func (resolver *httpLoginAdmission) ResolveLogin(ctx context.Context, candidate 
 	if decision.ShardID != cfg.ShardID {
 		// The gateway may use the proof to recover the still-active original
 		// connection. This process must not create/delete a login on this shard.
-		return nil, RespError{
-			ErrCode:    "FI.MAU.BRIDGE.LOGIN_ADMISSION_OTHER_SHARD",
-			Err:        "Continue signing in on the account's original server.",
-			StatusCode: http.StatusConflict,
-			ExtraData:  map[string]any{"login_admission": &decision},
-		}
+		return nil, otherShardError(&decision)
 	}
 	return &decision, nil
 }

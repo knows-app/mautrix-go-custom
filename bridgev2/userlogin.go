@@ -214,7 +214,7 @@ func (user *User) NewLogin(ctx context.Context, data *database.UserLogin, params
 	}
 	owner, admission, err := user.resolveLoginAdmission(ctx, data.ID, providerUserID)
 	if err != nil {
-		return nil, err
+		return nil, withLoginHandoff(ctx, err, data)
 	}
 	user = owner
 	data.BridgeID = user.BridgeID
