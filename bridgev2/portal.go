@@ -4212,6 +4212,11 @@ func (portal *Portal) handleRemoteDeliveryReceipt(ctx context.Context, source *U
 	for _, target := range evt.GetReceiptTargets() {
 		targetParts, err := portal.Bridge.DB.Message.GetAllPartsByID(ctx, portal.Receiver, target)
 		if err != nil {
+			if portal.backgroundCtx.Err() != nil {
+				// Knows: the portal was deleted (or the bridge is stopping) while the receipt waited; nothing left to mark.
+				log.Debug().Err(err).Msg("Portal deleted while handling delivery receipt")
+				return EventHandlingResultIgnored
+			}
 			log.Err(err).Str("target_id", string(target)).Msg("Failed to get target message for delivery receipt")
 			return EventHandlingResultFailed.WithError(err)
 		} else if len(targetParts) == 0 {
