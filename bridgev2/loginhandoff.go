@@ -48,7 +48,8 @@ var ErrBadLoginHandoff = RespError{
 	StatusCode: http.StatusBadRequest,
 }
 
-func otherShardError(decision *LoginAdmission) RespError {
+// OtherShardError is the refusal of a login whose permanent owner lives on another shard.
+func OtherShardError(decision *LoginAdmission) RespError {
 	return RespError{
 		ErrCode:    errCodeOtherShard,
 		Err:        "Continue signing in on the account's original server.",

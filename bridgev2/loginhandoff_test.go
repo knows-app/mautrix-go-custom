@@ -66,7 +66,7 @@ func (c *replaceableClient) PrepareHandoffReplacement(context.Context) func(cont
 }
 
 func otherShard(user id.UserID, login networkid.UserLoginID) error {
-	return otherShardError(decisionFor(user, login))
+	return OtherShardError(decisionFor(user, login))
 }
 
 func handoffFixture(t *testing.T) (owner *User, existing *UserLogin, raw *sql.DB, network *handoffNetwork) {
@@ -142,7 +142,7 @@ func TestOtherRefusalsCarryNoSession(t *testing.T) {
 
 func TestHandoffIsNeverLogged(t *testing.T) {
 	handoff := handoffFor("remote-1")
-	refused := otherShardError(decisionFor("@user_99:localhost", "remote-1"))
+	refused := OtherShardError(decisionFor("@user_99:localhost", "remote-1"))
 	refused.ExtraData["login_handoff"] = handoff
 	var out bytes.Buffer
 	log := zerolog.New(&out).Level(zerolog.TraceLevel)

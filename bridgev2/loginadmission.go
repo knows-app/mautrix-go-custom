@@ -136,7 +136,7 @@ func (resolver *httpLoginAdmission) ResolveLogin(ctx context.Context, candidate 
 	if decision.ShardID != cfg.ShardID {
 		// The gateway may use the proof to recover the still-active original
 		// connection. This process must not create/delete a login on this shard.
-		return nil, otherShardError(&decision)
+		return nil, OtherShardError(&decision)
 	}
 	return &decision, nil
 }
