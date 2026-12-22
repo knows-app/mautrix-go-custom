@@ -126,6 +126,23 @@ func TestLoginHandoffRouteMakesTheOwnersLogin(t *testing.T) {
 	require.NotContains(t, w.Body.String(), handoffSession)
 }
 
+// allow_matrix_auth is on for every shard: a Matrix user's own token passes the middleware, never this route.
+func TestLoginHandoffRouteRefusesAMatrixUsersOwnToken(t *testing.T) {
+	_, br, _, _ := handoffServer(t)
+	conn := &Connector{Bridge: br, Config: &bridgeconfig.Config{Provisioning: bridgeconfig.ProvisioningConfig{SharedSecret: handoffSecret}}}
+	prov := &ProvisioningAPI{br: conn, net: br.Network}
+	user, err := br.GetUserByMXID(context.Background(), "@user_7:localhost")
+	require.NoError(t, err)
+	r := httptest.NewRequest(http.MethodPost, "/v3/knows/login/handoff", strings.NewReader(handoffBody(1)))
+	r.Header.Set("Authorization", "Bearer a-matrix-access-token")
+	w := httptest.NewRecorder()
+	prov.PostLoginHandoff(w, r.WithContext(context.WithValue(r.Context(), provisioningUserKey, user)))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	login, err := br.GetExistingUserLoginByID(context.Background(), "remote-1")
+	require.NoError(t, err)
+	require.Nil(t, login)
+}
+
 func TestLoginHandoffRouteRefuses(t *testing.T) {
 	for name, tc := range map[string]struct {
 		secret, body string

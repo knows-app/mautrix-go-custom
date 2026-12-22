@@ -190,6 +190,9 @@ type NewLoginParams struct {
 	LoadUserLogin     func(context.Context, *UserLogin) error
 	DeleteOnConflict  bool
 	DontReuseExisting bool
+
+	// requireOwner refuses a login that admission gives to another user (AcceptLoginHandoff).
+	requireOwner bool
 }
 
 // NewLogin creates a UserLogin object for this user with the given parameters.
@@ -215,6 +218,9 @@ func (user *User) NewLogin(ctx context.Context, data *database.UserLogin, params
 	owner, admission, err := user.resolveLoginAdmission(ctx, data.ID, providerUserID)
 	if err != nil {
 		return nil, withLoginHandoff(ctx, err, data)
+	}
+	if params != nil && params.requireOwner && owner.MXID != user.MXID {
+		return nil, ErrLoginAdmissionConflict
 	}
 	user = owner
 	data.BridgeID = user.BridgeID
@@ -242,10 +248,12 @@ func (user *User) NewLogin(ctx context.Context, data *database.UserLogin, params
 	if existing != nil && existing.UserMXID != user.MXID {
 		// Managed admission must never delete an old login to resolve a
 		// disagreement. Preserve its rooms and require an explicit repair.
-		if admission != nil {
+		// Only a login the API names as left over (its account was removed)
+		// is replaced, and only when it is still that user's.
+		if admission != nil && (admission.ReplacesMXID == "" || admission.ReplacesMXID != existing.UserMXID) {
 			return nil, ErrLoginAdmissionConflict
 		}
-		if !params.DeleteOnConflict {
+		if admission == nil && !params.DeleteOnConflict {
 			return nil, fmt.Errorf("%s is already logged in with that account", existing.UserMXID)
 		}
 		existing.Delete(ctx, status.BridgeState{StateEvent: status.StateLoggedOut, Reason: "LOGIN_OVERRIDDEN_ANOTHER_USER"}, DeleteOpts{

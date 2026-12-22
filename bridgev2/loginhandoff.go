@@ -48,6 +48,14 @@ var ErrBadLoginHandoff = RespError{
 	StatusCode: http.StatusBadRequest,
 }
 
+// ErrLoginHandoffOff is answered while this shard has no admission yet: the caller then goes on as with an image that
+// does not know the route (404), using the login that is already here.
+var ErrLoginHandoffOff = RespError{
+	ErrCode:    "FI.MAU.BRIDGE.LOGIN_HANDOFF_OFF",
+	Err:        "This server does not take logins over.",
+	StatusCode: http.StatusNotFound,
+}
+
 // OtherShardError is the refusal of a login whose permanent owner lives on another shard.
 func OtherShardError(decision *LoginAdmission) RespError {
 	return RespError{
@@ -61,10 +69,13 @@ func OtherShardError(decision *LoginAdmission) RespError {
 // withLoginHandoff adds the session just made to an other-shard refusal. Any other error is returned as it is.
 func withLoginHandoff(ctx context.Context, err error, data *database.UserLogin) error {
 	var refused RespError
-	if !errors.As(err, &refused) || refused.ErrCode != errCodeOtherShard || refused.ExtraData == nil || data.Metadata == nil {
+	if !errors.As(err, &refused) || refused.ErrCode != errCodeOtherShard || refused.ExtraData == nil {
 		return err
 	}
-	metadata, marshalErr := json.Marshal(data.Metadata)
+	metadata, marshalErr := json.RawMessage("{}"), error(nil)
+	if data.Metadata != nil { // a login can be nothing but its ID (iMessage: the phone's install)
+		metadata, marshalErr = json.Marshal(data.Metadata)
+	}
 	if marshalErr != nil {
 		// The error could echo a value of the session.
 		zerolog.Ctx(ctx).Error().Msg("Failed to marshal the login to hand over to its own shard")
@@ -82,7 +93,7 @@ func withLoginHandoff(ctx context.Context, err error, data *database.UserLogin) 
 // keeps its ID, Matrix user and rooms, and is connected as at startup.
 func (user *User) AcceptLoginHandoff(ctx context.Context, handoff *LoginHandoff) (*UserLogin, error) {
 	if user.Bridge.LoginAdmission == nil && (user.Bridge.Config == nil || user.Bridge.Config.LoginAdmission == nil) {
-		return nil, ErrLoginAdmissionUnavailable
+		return nil, ErrLoginHandoffOff
 	}
 	if handoff == nil || handoff.LoginID == "" || len(handoff.Metadata) == 0 || bytes.Equal(bytes.TrimSpace(handoff.Metadata), []byte("null")) {
 		return nil, ErrBadLoginHandoff
@@ -106,7 +117,7 @@ func (user *User) AcceptLoginHandoff(ctx context.Context, handoff *LoginHandoff)
 	}
 	login, err := user.NewLogin(ctx, &database.UserLogin{
 		ID: handoff.LoginID, RemoteName: handoff.RemoteName, RemoteProfile: handoff.RemoteProfile, Metadata: metadata,
-	}, nil)
+	}, &NewLoginParams{requireOwner: true})
 	if err != nil {
 		var refused RespError
 		if errors.As(err, &refused) && refused.ExtraData[loginHandoffExtra] != nil {

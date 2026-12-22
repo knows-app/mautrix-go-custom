@@ -46,6 +46,10 @@ func (n *handoffNetwork) LoadUserLogin(_ context.Context, login *UserLogin) erro
 	return nil
 }
 
+type statusMatrix struct{ MatrixConnector }
+
+func (*statusMatrix) SendBridgeStatus(context.Context, *status.BridgeState) error { return nil }
+
 type handoffClient struct {
 	NetworkAPI
 	connected chan string
@@ -209,8 +213,65 @@ func TestAcceptHandoffNeedsAdmission(t *testing.T) {
 	owner, existing, _, _ := handoffFixture(t)
 	owner.Bridge.LoginAdmission = nil
 	_, err := owner.AcceptLoginHandoff(context.Background(), handoffFor(existing.ID))
-	require.ErrorIs(t, err, ErrLoginAdmissionUnavailable)
+	require.ErrorIs(t, err, ErrLoginHandoffOff)
+	require.Equal(t, 404, ErrLoginHandoffOff.StatusCode, "the gateway goes on as with an older image")
 	require.Equal(t, 0, existing.Client.(*admissionTestClient).disconnects)
+}
+
+func TestAcceptHandoffNeverGivesTheCallersSessionToTheOwner(t *testing.T) {
+	owner, existing, raw, network := handoffFixture(t) // admission names @user_7 whoever asks
+	stranger := owner.Bridge.usersByMXID["@user_99:localhost"]
+	_, err := stranger.AcceptLoginHandoff(context.Background(), handoffFor(existing.ID))
+	require.ErrorIs(t, err, ErrLoginAdmissionConflict)
+	require.Equal(t, 0, existing.Client.(*admissionTestClient).disconnects)
+	require.Empty(t, network.clients)
+	var metadata string
+	require.NoError(t, raw.QueryRow("SELECT metadata FROM user_login WHERE id='remote-1'").Scan(&metadata))
+	require.NotContains(t, metadata, plantedSession)
+}
+
+func TestALoginThatIsOnlyItsIDIsHandedOver(t *testing.T) {
+	candidate, existing, _ := admissionFixture(t)
+	candidate.Bridge.LoginAdmission = admissionResolverFunc(func(_ context.Context, user id.UserID, login networkid.UserLoginID, _ string) (*LoginAdmission, error) {
+		return nil, otherShard(user, login)
+	})
+	candidate.Bridge.Network = &handoffNetwork{}
+	_, err := candidate.NewLogin(context.Background(), &database.UserLogin{ID: existing.ID}, nil)
+	var refused RespError
+	require.ErrorAs(t, err, &refused)
+	require.JSONEq(t, `{}`, string(refused.ExtraData["login_handoff"].(*LoginHandoff).Metadata))
+}
+
+// The account was removed and its bridge logout never went through: the person can still sign in again.
+func TestALeftOverLoginIsReplacedOnlyWhenNamed(t *testing.T) {
+	for replaces, want := range map[id.UserID]bool{"@user_7:localhost": true, "": false, "@user_8:localhost": false} {
+		t.Run("replaces "+string(replaces), func(t *testing.T) {
+			candidate, existing, raw := admissionFixture(t)
+			network := &handoffNetwork{}
+			candidate.Bridge.Network = network
+			existing.BridgeState = candidate.Bridge.NewBridgeStateQueue(existing)
+			candidate.Bridge.Matrix = &statusMatrix{}
+			existing.SpaceRoom = ""
+			candidate.Bridge.LoginAdmission = admissionResolverFunc(func(_ context.Context, user id.UserID, login networkid.UserLoginID, _ string) (*LoginAdmission, error) {
+				decision := decisionFor(user, login)
+				decision.OwnerMXID, decision.ReplacesMXID = user, replaces
+				return decision, nil
+			})
+			login, err := candidate.NewLogin(context.Background(), &database.UserLogin{ID: existing.ID, Metadata: &handoffMeta{Cookies: "new"}}, nil)
+			var owner string
+			require.NoError(t, raw.QueryRow("SELECT user_mxid FROM user_login WHERE id='remote-1'").Scan(&owner))
+			if want {
+				require.NoError(t, err)
+				require.Equal(t, candidate.MXID, login.UserMXID)
+				require.Equal(t, "@user_99:localhost", owner)
+				require.Equal(t, 1, existing.Client.(*admissionTestClient).disconnects)
+			} else {
+				require.ErrorIs(t, err, ErrLoginAdmissionConflict)
+				require.Equal(t, "@user_7:localhost", owner)
+				require.Equal(t, 0, existing.Client.(*admissionTestClient).disconnects)
+			}
+		})
+	}
 }
 
 func TestAcceptHandoffSentToTheWrongShardGivesTheSessionToNobody(t *testing.T) {
