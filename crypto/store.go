@@ -91,6 +91,8 @@ type Store interface {
 	GetAllGroupSessions(context.Context) dbutil.RowIter[*InboundGroupSession]
 	// GetGroupSessionsWithoutKeyBackupVersion gets all the inbound Megolm sessions in the store that do not match given key backup version.
 	GetGroupSessionsWithoutKeyBackupVersion(context.Context, id.KeyBackupVersion) dbutil.RowIter[*InboundGroupSession]
+	// MarkGroupSessionsBackedUp updates the key backup version of the given inbound Megolm sessions without overwriting their session state.
+	MarkGroupSessionsBackedUp(context.Context, id.KeyBackupVersion, map[id.RoomID][]id.SessionID) error
 
 	// AddOutboundGroupSession inserts the given outbound Megolm session into the store.
 	//
@@ -449,6 +451,26 @@ func (gs *MemoryStore) GetGroupSessionsWithoutKeyBackupVersion(_ context.Context
 	return dbutil.NewSliceIter(result)
 }
 
+func (gs *MemoryStore) MarkGroupSessionsBackedUp(_ context.Context, version id.KeyBackupVersion, sessions map[id.RoomID][]id.SessionID) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
+	for roomID, sessionIDs := range sessions {
+		room, ok := gs.GroupSessions[roomID]
+		if !ok {
+			continue
+		}
+		for _, sessionID := range sessionIDs {
+			if stored, ok := room[sessionID]; ok {
+				stored.KeyBackupVersion = version
+			}
+		}
+	}
+	return gs.save()
+}
+
 func (gs *MemoryStore) AddOutboundGroupSession(_ context.Context, session *OutboundGroupSession) error {
 	gs.lock.Lock()
 	defer gs.lock.Unlock()
@@ -651,8 +673,8 @@ func (gs *MemoryStore) GetOutdatedTrackedUsers(_ context.Context) ([]id.UserID, 
 }
 
 func (gs *MemoryStore) PutCrossSigningKey(_ context.Context, userID id.UserID, usage id.CrossSigningUsage, key id.Ed25519) error {
-	gs.lock.RLock()
-	defer gs.lock.RUnlock()
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
 	userKeys, ok := gs.CrossSigningKeys[userID]
 	if !ok {
 		userKeys = make(map[id.CrossSigningUsage]id.CrossSigningKey)
@@ -679,12 +701,12 @@ func (gs *MemoryStore) GetCrossSigningKeys(_ context.Context, userID id.UserID) 
 	if !ok {
 		return map[id.CrossSigningUsage]id.CrossSigningKey{}, nil
 	}
-	return keys, nil
+	return maps.Clone(keys), nil
 }
 
 func (gs *MemoryStore) ResetMasterKeyTOFU(_ context.Context, userID id.UserID, key id.Ed25519) error {
-	gs.lock.RLock()
-	defer gs.lock.RUnlock()
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
 	userKeys, ok := gs.CrossSigningKeys[userID]
 	if !ok {
 		return fmt.Errorf("no cross-signing keys for user %s", userID)
@@ -701,8 +723,8 @@ func (gs *MemoryStore) ResetMasterKeyTOFU(_ context.Context, userID id.UserID, k
 }
 
 func (gs *MemoryStore) PutSignature(_ context.Context, signedUserID id.UserID, signedKey id.Ed25519, signerUserID id.UserID, signerKey id.Ed25519, signature string) error {
-	gs.lock.RLock()
-	defer gs.lock.RUnlock()
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
 	signedUserSigs, ok := gs.KeySignatures[signedUserID]
 	if !ok {
 		signedUserSigs = make(map[id.Ed25519]map[id.UserID]map[id.Ed25519]string)
@@ -737,7 +759,7 @@ func (gs *MemoryStore) GetSignaturesForKeyBy(_ context.Context, userID id.UserID
 	if !ok {
 		return map[id.Ed25519]string{}, nil
 	}
-	return sigsBySigner, nil
+	return maps.Clone(sigsBySigner), nil
 }
 
 func (gs *MemoryStore) IsKeySignedBy(ctx context.Context, userID id.UserID, key id.Ed25519, signerID id.UserID, signerKey id.Ed25519) (bool, error) {
@@ -750,8 +772,8 @@ func (gs *MemoryStore) IsKeySignedBy(ctx context.Context, userID id.UserID, key 
 }
 
 func (gs *MemoryStore) DropSignaturesByKey(_ context.Context, userID id.UserID, key id.Ed25519) (int64, error) {
-	gs.lock.RLock()
-	defer gs.lock.RUnlock()
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
 	var count int64
 	for _, userSigs := range gs.KeySignatures {
 		for _, keySigs := range userSigs {

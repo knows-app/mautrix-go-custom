@@ -124,6 +124,11 @@ type MatrixConnectorWithURLPreviews interface {
 	GetURLPreview(ctx context.Context, url string) (*event.LinkPreview, error)
 }
 
+type MatrixConnectorWithExistingRoomLookup interface {
+	MatrixConnector
+	FindExistingDeterministicRoomID(ctx context.Context, portalKeys []networkid.PortalKey) (id.RoomID, error)
+}
+
 type MatrixConnectorWithPostRoomBridgeHandling interface {
 	MatrixConnector
 	HandleNewlyBridgedRoom(ctx context.Context, roomID id.RoomID) error
@@ -255,6 +260,11 @@ type StreamOrderReadingMatrixAPI interface {
 type MarkAsDMMatrixAPI interface {
 	MatrixAPI
 	MarkAsDM(ctx context.Context, roomID id.RoomID, otherUser id.UserID) error
+}
+
+type MarkAsDoneMatrixAPI interface {
+	MatrixAPI
+	MarkAsDone(ctx context.Context, roomID id.RoomID) error
 }
 
 // MatrixAPIWithArbitraryRoomState is an extension of MatrixAPI that allows fetching arbitrary state events from a room.

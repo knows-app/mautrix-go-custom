@@ -35,9 +35,10 @@ const KnowsBackwardDueNowEnv = "KNOWS_BACKWARD_DUE_NOW"
 // room (doForwardBackfill), then, with KNOWS_BACKWARD_DUE_NOW, its backward task
 // made due. firstBatch is true when the caller makes the task due itself
 // (WithKnowsFirstBatch).
-func (portal *Portal) knowsInitialForwardBackfill(ctx context.Context, source *UserLogin, bundle any, firstBatch bool) {
-	portal.doForwardBackfill(ctx, source, nil, bundle)
+func (portal *Portal) knowsInitialForwardBackfill(ctx context.Context, source *UserLogin, bundle any, firstBatch bool) bool {
+	pastUnreadThreshold := portal.doForwardBackfill(ctx, source, nil, bundle)
 	if !firstBatch && KnowsFlag(KnowsBackwardDueNowEnv) {
 		portal.knowsMakeBackfillTaskDue(ctx, source)
 	}
+	return pastUnreadThreshold
 }

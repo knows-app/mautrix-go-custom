@@ -107,7 +107,9 @@ func TestKnowsFillGapWithNothingNewIsNotAnError(t *testing.T) {
 
 	newResp := func(gap bool, called *bool) *FetchMessagesResponse {
 		return &FetchMessagesResponse{
-			KnowsFillGap:     gap,
+			KnowsFillGap: gap,
+			// Upstream marks a task done instead of failing when nothing is left and HasMore is false.
+			HasMore:          true,
 			Messages:         []*BackfillMessage{{ID: "m1", Timestamp: time.Unix(0, 2000*int64(time.Millisecond))}},
 			CompleteCallback: func() { *called = true },
 		}

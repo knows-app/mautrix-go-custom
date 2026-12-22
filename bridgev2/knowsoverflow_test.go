@@ -23,12 +23,13 @@ func knowsQueuePortal(t *testing.T, id string, buffer int, overflow bool) *Porta
 	br := &Bridge{Config: &bridgeconfig.BridgeConfig{PortalEventBuffer: buffer}, Log: zerolog.Nop()}
 	br.BackgroundCtx = context.Background()
 	portal := &Portal{
-		Portal:          &database.Portal{PortalKey: networkid.PortalKey{ID: networkid.PortalID(id)}},
-		Bridge:          br,
-		Log:             zerolog.Nop(),
-		RoomCreated:     exsync.NewEvent(),
-		events:          make(chan portalEvent, buffer),
-		knowsOverflowOn: overflow,
+		Portal:           &database.Portal{PortalKey: networkid.PortalKey{ID: networkid.PortalID(id)}},
+		Bridge:           br,
+		Log:              zerolog.Nop(),
+		RoomCreated:      exsync.NewEvent(),
+		events:           make(chan portalEvent, buffer),
+		knowsOverflowOn:  overflow,
+		eventLoopRunning: true,
 	}
 	portal.backgroundCtx, portal.cancelBackground = context.WithCancel(context.Background())
 	portal.deleted = portal.backgroundCtx.Done()
