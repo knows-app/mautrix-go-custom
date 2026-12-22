@@ -518,7 +518,11 @@ func (as *ASIntent) doUploadReq(ctx context.Context, file *event.EncryptedFileIn
 }
 
 func (as *ASIntent) SetDisplayName(ctx context.Context, name string) error {
-	return as.Matrix().SetDisplayName(ctx, name)
+	err := as.Matrix().SetDisplayName(ctx, name)
+	if err == nil {
+		as.knowsCacheOwnProfile(ctx, &name, nil) // Knows: see knowsprofilecache.go
+	}
+	return err
 }
 
 func (as *ASIntent) SetAvatarURL(ctx context.Context, avatarURL id.ContentURIString) error {
@@ -526,7 +530,11 @@ func (as *ASIntent) SetAvatarURL(ctx context.Context, avatarURL id.ContentURIStr
 	if err != nil {
 		return err
 	}
-	return as.Matrix().SetAvatarURL(ctx, parsedAvatarURL)
+	err = as.Matrix().SetAvatarURL(ctx, parsedAvatarURL)
+	if err == nil {
+		as.knowsCacheOwnProfile(ctx, nil, &avatarURL) // Knows: see knowsprofilecache.go
+	}
+	return err
 }
 
 func dataToFields(data any) (map[string]json.RawMessage, error) {
