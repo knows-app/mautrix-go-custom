@@ -173,7 +173,11 @@ func (store *SQLStateStore) IsInvited(ctx context.Context, roomID id.RoomID, use
 
 func (store *SQLStateStore) IsMembership(ctx context.Context, roomID id.RoomID, userID id.UserID, allowedMemberships ...event.Membership) bool {
 	membership, err := store.GetMembership(ctx, roomID, userID)
-	if err != nil {
+	if errors.Is(err, context.Canceled) {
+		// Knows: a cancelled context (portal deleted, bridge stopping) is not a database fault.
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Membership lookup canceled")
+		return false
+	} else if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to get membership")
 		return false
 	}
