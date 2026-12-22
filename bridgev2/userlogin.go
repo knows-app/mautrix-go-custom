@@ -190,6 +190,9 @@ type NewLoginParams struct {
 	LoadUserLogin     func(context.Context, *UserLogin) error
 	DeleteOnConflict  bool
 	DontReuseExisting bool
+
+	// requireOwner refuses a login that admission gives to another user (AcceptLoginHandoff).
+	requireOwner bool
 }
 
 // NewLogin creates a UserLogin object for this user with the given parameters.
@@ -214,7 +217,10 @@ func (user *User) NewLogin(ctx context.Context, data *database.UserLogin, params
 	}
 	owner, admission, err := user.resolveLoginAdmission(ctx, data.ID, providerUserID)
 	if err != nil {
-		return nil, err
+		return nil, withLoginHandoff(ctx, err, data)
+	}
+	if params != nil && params.requireOwner && owner.MXID != user.MXID {
+		return nil, ErrLoginAdmissionConflict
 	}
 	user = owner
 	data.BridgeID = user.BridgeID
@@ -242,10 +248,12 @@ func (user *User) NewLogin(ctx context.Context, data *database.UserLogin, params
 	if existing != nil && existing.UserMXID != user.MXID {
 		// Managed admission must never delete an old login to resolve a
 		// disagreement. Preserve its rooms and require an explicit repair.
-		if admission != nil {
+		// Only a login the API names as left over (its account was removed)
+		// is replaced, and only when it is still that user's.
+		if admission != nil && (admission.ReplacesMXID == "" || admission.ReplacesMXID != existing.UserMXID) {
 			return nil, ErrLoginAdmissionConflict
 		}
-		if !params.DeleteOnConflict {
+		if admission == nil && !params.DeleteOnConflict {
 			return nil, fmt.Errorf("%s is already logged in with that account", existing.UserMXID)
 		}
 		existing.Delete(ctx, status.BridgeState{StateEvent: status.StateLoggedOut, Reason: "LOGIN_OVERRIDDEN_ANOTHER_USER"}, DeleteOpts{
@@ -368,15 +376,20 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 			ul.Log.Err(err).Msg("Failed to get user portals")
 		}
 	}
-	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.ID)
+	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.UserLogin)
 	if err != nil {
 		ul.Log.Err(err).Msg("Failed to delete user login")
 	}
 	if !opts.unlocked {
 		ul.Bridge.cacheLock.Lock()
 	}
-	delete(ul.User.logins, ul.ID)
-	delete(ul.Bridge.userLoginsByID, ul.ID)
+	// A slow logout can end after the login was made again, by another user: only this one leaves the cache.
+	if ul.User.logins[ul.ID] == ul {
+		delete(ul.User.logins, ul.ID)
+	}
+	if ul.Bridge.userLoginsByID[ul.ID] == ul {
+		delete(ul.Bridge.userLoginsByID, ul.ID)
+	}
 	if !opts.unlocked {
 		ul.Bridge.cacheLock.Unlock()
 	}

@@ -42,6 +42,9 @@ type LoginAdmission struct {
 	OwnerMXID     id.UserID             `json:"owner_mxid"`
 	ShardID       string                `json:"shard_id"`
 	Proof         string                `json:"proof"`
+	// ReplacesMXID is the Matrix user of a login left over on this shard (its account was removed and the logout never
+	// went through). The login is deleted, without a remote logout, before the owner's is made.
+	ReplacesMXID id.UserID `json:"replaces_mxid,omitempty"`
 }
 
 // LoginAdmissionResolver selects a permanent Matrix owner and original shard.
@@ -136,12 +139,7 @@ func (resolver *httpLoginAdmission) ResolveLogin(ctx context.Context, candidate 
 	if decision.ShardID != cfg.ShardID {
 		// The gateway may use the proof to recover the still-active original
 		// connection. This process must not create/delete a login on this shard.
-		return nil, RespError{
-			ErrCode:    "FI.MAU.BRIDGE.LOGIN_ADMISSION_OTHER_SHARD",
-			Err:        "Continue signing in on the account's original server.",
-			StatusCode: http.StatusConflict,
-			ExtraData:  map[string]any{"login_admission": &decision},
-		}
+		return nil, OtherShardError(&decision)
 	}
 	return &decision, nil
 }
