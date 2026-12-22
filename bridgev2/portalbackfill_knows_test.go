@@ -118,7 +118,10 @@ func TestKnowsFillGapWithNothingNewIsNotAnError(t *testing.T) {
 	require.False(t, more)
 	require.True(t, called, "the complete callback still runs")
 
-	_, err = portal.doBackwardsBackfill(ctx, source, &database.BackfillTask{}, newResp(false, &called))
+	// Upstream: a finished task with nothing left after the cutoff is just done, so more pages are pending here.
+	pending := newResp(false, &called)
+	pending.HasMore = true
+	_, err = portal.doBackwardsBackfill(ctx, source, &database.BackfillTask{}, pending)
 	require.ErrorIs(t, err, errNoMessagesLeftAfterCutoff, "default behaviour is unchanged")
 
 	// Knows: a gap-fill batch never moves the portal's real backfill task.

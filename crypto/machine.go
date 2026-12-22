@@ -93,9 +93,11 @@ type OlmMachine struct {
 
 	CrossSigningKeys    *CrossSigningKeysCache
 	crossSigningPubkeys *CrossSigningPublicKeysCache
+	crossSigningLock    sync.Mutex
 
-	crossSigningPubkeysFetched bool
-	ownDeviceKeysCache         atomic.Pointer[mautrix.DeviceKeys]
+	crossSigningPubkeysFetched    bool
+	ownCrossSigningPublishCounter atomic.Uint64
+	ownDeviceKeysCache            atomic.Pointer[mautrix.DeviceKeys]
 
 	DeleteOutboundKeysOnAck      bool
 	DontStoreOutboundKeys        bool
@@ -309,11 +311,14 @@ func (mach *OlmMachine) HandleDeviceLists(ctx context.Context, dl *mautrix.Devic
 }
 
 func (mach *OlmMachine) otkCountIsForCrossSigningKey(otkCount *mautrix.OTKCount) bool {
-	if mach.crossSigningPubkeys == nil || otkCount.UserID != mach.Client.UserID {
+	mach.crossSigningLock.Lock()
+	pubkeys := mach.crossSigningPubkeys
+	mach.crossSigningLock.Unlock()
+	if pubkeys == nil || otkCount.UserID != mach.Client.UserID {
 		return false
 	}
 	switch id.Ed25519(otkCount.DeviceID) {
-	case mach.crossSigningPubkeys.MasterKey, mach.crossSigningPubkeys.UserSigningKey, mach.crossSigningPubkeys.SelfSigningKey:
+	case pubkeys.MasterKey, pubkeys.UserSigningKey, pubkeys.SelfSigningKey:
 		return true
 	}
 	return false
@@ -696,7 +701,13 @@ func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *Inbound
 	if err != nil && !errors.Is(err, ErrGroupSessionWithheld) {
 		return fmt.Errorf("failed to check for existing group session: %w", err)
 	} else if existing != nil {
-		if existing.Internal.FirstKnownIndex() <= igs.Internal.FirstKnownIndex() {
+		sameKey := existing.Internal.HasSameKey(igs.Internal)
+		existingMoreTrusted := (existing.Internal.IsVerified() || existing.KeySource.Int() > igs.KeySource.Int()) &&
+			!igs.Internal.IsVerified()
+		if existingMoreTrusted && !sameKey {
+			return fmt.Errorf("new session has different key than existing session, refusing to overwrite")
+		}
+		if existing.Internal.FirstKnownIndex() <= igs.Internal.FirstKnownIndex() && (existingMoreTrusted || sameKey) {
 			if existing.KeySource == id.KeySourceDirect || igs.KeySource != id.KeySourceDirect {
 				// The new session is no better than the existing one, don't do anything.
 				return nil
@@ -712,7 +723,7 @@ func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *Inbound
 		}
 
 		// Use oldest received at time
-		if igs.ReceivedAt.After(existing.ReceivedAt) {
+		if igs.ReceivedAt.After(existing.ReceivedAt) && sameKey {
 			igs.ReceivedAt = existing.ReceivedAt
 		}
 	}
@@ -987,7 +998,7 @@ func (mach *OlmMachine) RepairOneTimeKeys(ctx context.Context) error {
 		} else {
 			log.Debug().Any("claimed_keys", claimed).Msg("Claimed own key")
 			for keyID, key := range claimed {
-				if ok, err = signatures.VerifySignatureJSON(key.RawData, mach.Client.UserID, mach.Client.DeviceID.String(), mach.OwnIdentity().SigningKey); err != nil {
+				if ok, err = signatures.VerifySignatureJSON(&key, mach.Client.UserID, mach.Client.DeviceID.String(), mach.OwnIdentity().SigningKey); err != nil {
 					log.Warn().Err(err).Stringer("key_id", keyID).Msg("Failed to verify signature of claimed key")
 				} else if !ok {
 					claimedInvalidSig++

@@ -10,7 +10,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -351,6 +351,13 @@ func (store *SQLStateStore) GetAllMembers(ctx context.Context, roomID id.RoomID)
 func (store *SQLStateStore) SetEncryptionEvent(ctx context.Context, roomID id.RoomID, content *event.EncryptionEventContent) error {
 	if roomID == "" {
 		return fmt.Errorf("room ID is empty")
+	}
+	if content == nil || content.Algorithm != id.AlgorithmMegolmV1 {
+		if encrypted, err := store.IsEncrypted(ctx, roomID); err != nil {
+			return err
+		} else if encrypted {
+			return nil
+		}
 	}
 	contentBytes, err := json.Marshal(content)
 	if err != nil {

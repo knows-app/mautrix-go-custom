@@ -121,19 +121,19 @@ func knowsRoomReadyFromContext(ctx context.Context) func() {
 // createMatrixRoomInLoop just created. Without WithKnowsFirstBatch it is
 // doForwardBackfill, unchanged (with KNOWS_BACKWARD_DUE_NOW, the backward task
 // is then made due: knowsInitialForwardBackfill).
-func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *UserLogin, bundle any) {
+func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *UserLogin, bundle any) bool {
 	req := knowsFirstBatchFromContext(ctx)
 	limit := portal.Bridge.Config.Backfill.MaxInitialMessages
 	// Without batch sending the rest could not be written above the first batch: one pass, as upstream.
 	if req == nil || bundle != nil || limit <= KnowsFirstBatchSize || !portal.Bridge.Matrix.GetCapabilities().BatchSending {
-		portal.knowsInitialForwardBackfill(ctx, source, bundle, req != nil)
+		past := portal.knowsInitialForwardBackfill(ctx, source, bundle, req != nil)
 		portal.knowsFirstBatchWritten(source)
 		if req != nil {
 			portal.knowsMakeBackfillTaskDue(ctx, source)
 			req.done()
 		}
 		portal.knowsHistoryDoneAfterForward(ctx, source)
-		return
+		return past
 	}
 	handedOff := false
 	defer func() {
@@ -149,7 +149,7 @@ func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *Us
 		req.answeredEarly.Store(true)
 		release()
 	})
-	oldest, more, firstDone := portal.knowsDoFirstBatch(bgCtx, source, limit)
+	oldest, more, firstDone, past := portal.knowsDoFirstBatch(bgCtx, source, limit)
 	capTimer.Stop()
 	portal.knowsFirstBatchWritten(source)
 	if !more {
@@ -159,7 +159,7 @@ func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *Us
 		release()
 		portal.knowsMakeBackfillTaskDue(bgCtx, source)
 		portal.knowsHistoryDoneAfterForward(bgCtx, source)
-		return
+		return past
 	}
 	req.answeredEarly.Store(true)
 	release()
@@ -182,6 +182,7 @@ func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *Us
 		portal.knowsMakeBackfillTaskDue(bgCtx, source)
 		portal.knowsHistoryDoneAfterForward(bgCtx, source)
 	}()
+	return past
 }
 
 func (portal *Portal) knowsFirstBatchWritten(source *UserLogin) {
@@ -198,18 +199,18 @@ func (portal *Portal) knowsFirstBatchWritten(source *UserLogin) {
 //
 // The response's CompleteCallback is not run here but returned as firstDone,
 // for the caller to run once the whole initial history is written.
-func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, limit int) (oldest time.Time, more bool, firstDone func()) {
+func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, limit int) (oldest time.Time, more bool, firstDone func(), pastUnread bool) {
 	log := zerolog.Ctx(ctx).With().Str("action", "forward backfill").Str("knows_pass", "first_batch").Logger()
 	ctx = log.WithContext(ctx)
 	if !portal.forwardBackfillLock.TryLock() {
 		log.Warn().Msg("Another forward backfill is already running")
-		return time.Time{}, false, nil
+		return time.Time{}, false, nil, false
 	}
 	defer portal.forwardBackfillLock.Unlock()
 	api, ok := source.Client.(BackfillingNetworkAPI)
 	if !ok {
 		log.Debug().Msg("Network API does not support backfilling")
-		return time.Time{}, false, nil
+		return time.Time{}, false, nil, false
 	}
 	portal.backfillLock.Lock()
 	defer portal.backfillLock.Unlock()
@@ -224,13 +225,13 @@ func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, 
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to fetch first batch for forward backfill")
 		reportBackfillFailure(ctx, "forward_fetch", err)
 		// The second pass fetches the whole history, as without the opt-in.
-		return time.Time{}, true, nil
+		return time.Time{}, true, nil, false
 	} else if resp == nil {
 		log.Debug().Msg("Didn't get backfill response")
-		return time.Time{}, false, nil
+		return time.Time{}, false, nil, false
 	} else if len(resp.Messages) == 0 {
 		log.Debug().Msg("No messages to backfill")
-		return time.Time{}, false, resp.CompleteCallback
+		return time.Time{}, false, resp.CompleteCallback, false
 	}
 	fetched := len(resp.Messages)
 	// A full first batch means there may be more; a short one (or a connector that
@@ -238,18 +239,16 @@ func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, 
 	more = fetched >= KnowsFirstBatchSize && fetched < limit
 	resp.Messages = portal.cutoffMessages(ctx, resp.Messages, resp.AggressiveDeduplication, true, nil)
 	if len(resp.Messages) == 0 {
-		return time.Time{}, more, resp.CompleteCallback
+		return time.Time{}, more, resp.CompleteCallback, false
 	}
 	err = portal.sendBackfill(ctx, source, resp.Messages, true, resp.MarkRead, false, nil)
 	if err != nil {
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to send first batch of forward backfill")
 		reportBackfillFailure(ctx, "forward_send", err)
-		return time.Time{}, true, nil
-	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(resp.Messages[0].Timestamp) &&
-		!portal.isPastUnreadThreshold(resp.Messages) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+		return time.Time{}, true, nil, false
 	}
-	return resp.Messages[0].Timestamp, more, resp.CompleteCallback
+	portal.markBackfillReadUpTo(ctx, source, resp)
+	return resp.Messages[0].Timestamp, more, resp.CompleteCallback, portal.isPastUnreadThreshold(resp.Messages)
 }
 
 // knowsDoRestOfHistory is the second pass, outside the event loop: the same
@@ -308,9 +307,8 @@ func (portal *Portal) knowsDoRestOfHistory(ctx context.Context, source *UserLogi
 	if err != nil {
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to send the rest of the initial history")
 		reportBackfillFailure(ctx, "forward_send", err)
-	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(messages[0].Timestamp) &&
-		!portal.isPastUnreadThreshold(messages) && (oldest.IsZero() || resp.ReadUpTo.Before(oldest)) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+	} else if oldest.IsZero() || resp.ReadUpTo.Before(oldest) {
+		portal.markBackfillReadUpTo(ctx, source, &FetchMessagesResponse{Messages: messages, MarkRead: resp.MarkRead, ReadUpTo: resp.ReadUpTo})
 	}
 }
 
