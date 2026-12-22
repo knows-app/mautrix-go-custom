@@ -274,6 +274,70 @@ func TestALeftOverLoginIsReplacedOnlyWhenNamed(t *testing.T) {
 	}
 }
 
+func TestALeftOverLoginsRuntimeSessionIsCleanedOnlyWhenReplaced(t *testing.T) {
+	for _, named := range []bool{true, false} {
+		t.Run(fmt.Sprintf("named %t", named), func(t *testing.T) {
+			_, existing, _, _ := handoffFixture(t)
+			old := &replaceableClient{}
+			existing.Client = old
+			existing.BridgeState = existing.Bridge.NewBridgeStateQueue(existing)
+			existing.Bridge.Matrix = &statusMatrix{}
+			existing.SpaceRoom = ""
+			existing.Bridge.LoginAdmission = admissionResolverFunc(func(_ context.Context, user id.UserID, login networkid.UserLoginID, _ string) (*LoginAdmission, error) {
+				decision := decisionFor(user, login)
+				decision.OwnerMXID = user
+				if named {
+					decision.ReplacesMXID = existing.UserMXID
+				}
+				return decision, nil
+			})
+			caller := existing.Bridge.usersByMXID["@user_99:localhost"]
+			_, err := caller.AcceptLoginHandoff(context.Background(), handoffFor(existing.ID))
+			if named {
+				require.NoError(t, err)
+				require.Equal(t, 1, old.cleaned)
+			} else {
+				require.ErrorIs(t, err, ErrLoginAdmissionConflict)
+				require.Equal(t, 0, old.cleaned)
+			}
+		})
+	}
+}
+
+// slowLogoutClient answers its remote logout only once the login has been made again by another user.
+type slowLogoutClient struct {
+	admissionTestClient
+	logout func()
+}
+
+func (c *slowLogoutClient) LogoutRemote(context.Context) { c.logout() }
+
+func TestALateLogoutLeavesTheLoginMadeSinceAlone(t *testing.T) {
+	candidate, existing, raw := admissionFixture(t)
+	candidate.Bridge.Network = &handoffNetwork{}
+	candidate.Bridge.Matrix = &statusMatrix{}
+	existing.BridgeState = candidate.Bridge.NewBridgeStateQueue(existing)
+	existing.SpaceRoom = ""
+	replacement := &UserLogin{
+		UserLogin: &database.UserLogin{BridgeID: existing.BridgeID, UserMXID: candidate.MXID, ID: existing.ID, Metadata: &handoffMeta{}},
+		Bridge:    candidate.Bridge, User: candidate, Log: existing.Log,
+	}
+	existing.Client = &slowLogoutClient{logout: func() {
+		_, err := raw.Exec("DELETE FROM user_login WHERE id='remote-1'")
+		require.NoError(t, err)
+		require.NoError(t, candidate.Bridge.DB.UserLogin.Insert(context.Background(), replacement.UserLogin))
+		candidate.Bridge.userLoginsByID[existing.ID] = replacement
+		candidate.logins[existing.ID] = replacement
+	}}
+	existing.Logout(context.Background())
+	var owner string
+	require.NoError(t, raw.QueryRow("SELECT user_mxid FROM user_login WHERE id='remote-1'").Scan(&owner))
+	require.Equal(t, "@user_99:localhost", owner)
+	require.Same(t, replacement, candidate.Bridge.userLoginsByID[existing.ID])
+	require.Same(t, replacement, candidate.logins[existing.ID])
+	require.NotContains(t, existing.User.logins, existing.ID)
+}
+
 func TestAcceptHandoffSentToTheWrongShardGivesTheSessionToNobody(t *testing.T) {
 	owner, existing, _, _ := handoffFixture(t)
 	owner.Bridge.LoginAdmission = admissionResolverFunc(func(_ context.Context, user id.UserID, login networkid.UserLoginID, _ string) (*LoginAdmission, error) {

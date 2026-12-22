@@ -376,15 +376,20 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 			ul.Log.Err(err).Msg("Failed to get user portals")
 		}
 	}
-	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.ID)
+	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.UserLogin)
 	if err != nil {
 		ul.Log.Err(err).Msg("Failed to delete user login")
 	}
 	if !opts.unlocked {
 		ul.Bridge.cacheLock.Lock()
 	}
-	delete(ul.User.logins, ul.ID)
-	delete(ul.Bridge.userLoginsByID, ul.ID)
+	// A slow logout can end after the login was made again, by another user: only this one leaves the cache.
+	if ul.User.logins[ul.ID] == ul {
+		delete(ul.User.logins, ul.ID)
+	}
+	if ul.Bridge.userLoginsByID[ul.ID] == ul {
+		delete(ul.Bridge.userLoginsByID, ul.ID)
+	}
 	if !opts.unlocked {
 		ul.Bridge.cacheLock.Unlock()
 	}

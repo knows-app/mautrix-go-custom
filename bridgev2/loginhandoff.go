@@ -110,7 +110,7 @@ func (user *User) AcceptLoginHandoff(ctx context.Context, handoff *LoginHandoff)
 		return nil, err
 	}
 	var cleanup func(context.Context)
-	if existing != nil && existing.UserMXID == user.MXID {
+	if existing != nil { // this user's own, or the one admission lets it replace (NewLogin refuses any other)
 		if replacer, ok := existing.Client.(LoginHandoffReplacer); ok {
 			cleanup = replacer.PrepareHandoffReplacement(ctx)
 		}

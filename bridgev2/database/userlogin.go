@@ -54,7 +54,7 @@ const (
 		WHERE bridge_id=$1 AND user_mxid=$2 AND id=$3
 	`
 	deleteUserLoginQuery = `
-		DELETE FROM user_login WHERE bridge_id=$1 AND id=$2
+		DELETE FROM user_login WHERE bridge_id=$1 AND user_mxid=$2 AND id=$3
 	`
 )
 
@@ -85,8 +85,9 @@ func (uq *UserLoginQuery) Update(ctx context.Context, login *UserLogin) error {
 	return uq.Exec(ctx, updateUserLoginQuery, login.ensureHasMetadata(uq.MetaType).sqlVariables()...)
 }
 
-func (uq *UserLoginQuery) Delete(ctx context.Context, loginID networkid.UserLoginID) error {
-	return uq.Exec(ctx, deleteUserLoginQuery, uq.BridgeID, loginID)
+// Delete removes this user's login, never one that another user has made with the same ID since.
+func (uq *UserLoginQuery) Delete(ctx context.Context, login *UserLogin) error {
+	return uq.Exec(ctx, deleteUserLoginQuery, uq.BridgeID, login.UserMXID, login.ID)
 }
 
 func (u *UserLogin) Scan(row dbutil.Scannable) (*UserLogin, error) {
