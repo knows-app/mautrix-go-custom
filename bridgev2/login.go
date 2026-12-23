@@ -162,7 +162,7 @@ func (ls *LoginStep) MarshalZerologObject(e *zerolog.Event) {
 		Str("txn_id", ls.TxnID).
 		Str("instructions", ls.Instructions)
 	if ls.DisplayAndWaitParams != nil {
-		e.Any("display_and_wait", ls.DisplayAndWaitParams)
+		e.Object("display_and_wait", ls.DisplayAndWaitParams)
 	}
 	if ls.CookiesParams != nil {
 		e.Object("cookies", ls.CookiesParams)
@@ -243,6 +243,15 @@ type LoginDisplayAndWaitParams struct {
 	// If set, the client may allow the user to go back from this step. The
 	// context passed to Wait will be cancelled with ErrLoginStepCancelled.
 	CanCancel bool `json:"can_cancel,omitzero"`
+}
+
+// MarshalZerologObject leaves out what is displayed: a PIN, a pairing code or
+// a QR payload signs in to the account for as long as it is valid.
+func (ldwp *LoginDisplayAndWaitParams) MarshalZerologObject(e *zerolog.Event) {
+	e.Str("type", string(ldwp.Type)).
+		Bool("has_data", ldwp.Data != "").
+		Bool("has_image", ldwp.ImageURL != "").
+		Bool("can_cancel", ldwp.CanCancel)
 }
 
 type LoginCookieFieldSourceType string
