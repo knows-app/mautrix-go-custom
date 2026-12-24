@@ -292,7 +292,7 @@ func (br *Bridge) ResendBridgeInfo(ctx context.Context, resendInfo, resendCaps b
 					portal.CapState.Source = ""
 					portal.UpdateCapabilities(ctx, logins[0], true)
 				} else if !found {
-					log.Warn().
+					br.knowsNoCapsLoginEvent(ctx, &log, portal).
 						Stringer("room_id", portal.MXID).
 						Object("portal_key", portal.PortalKey).
 						Msg("No user login found to update capabilities")
