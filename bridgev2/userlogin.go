@@ -634,7 +634,7 @@ func (ul *UserLogin) disconnectInternal(timeout time.Duration) {
 		case <-time.After(2 * time.Second):
 			ul.Log.Warn().Msg("Client disconnection taking long")
 		case <-timeoutC:
-			ul.Log.Error().Msg("Client disconnection timed out")
+			ul.Log.Warn().Dur("timeout", timeout).Msg("Client disconnection timed out") // Knows: only reached at shutdown; a connector stuck on its socket is not a bridge error
 			return
 		}
 	}
