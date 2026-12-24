@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -379,7 +380,7 @@ func (ghost *Ghost) pushProfileChanges(ctx context.Context, nameChanged, avatarC
 	}
 	if ghost.Bridge.Matrix.GetCapabilities().ReplaceEntireProfile {
 		if err := ghost.Intent.SetProfile(ctx, ghost.getFullProfile()); err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to set profile")
+			zerolog.Ctx(ctx).WithLevel(profileErrLevel(err)).Err(err).Msg("Failed to set profile")
 		} else {
 			ghost.NameSet = true
 			ghost.AvatarSet = true
@@ -388,27 +389,36 @@ func (ghost *Ghost) pushProfileChanges(ctx context.Context, nameChanged, avatarC
 	} else {
 		if nameChanged {
 			if err := ghost.Intent.SetDisplayName(ctx, ghost.Name); err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to set display name")
+				zerolog.Ctx(ctx).WithLevel(profileErrLevel(err)).Err(err).Msg("Failed to set display name")
 			} else {
 				ghost.NameSet = true
 			}
 		}
 		if avatarChanged {
 			if err := ghost.Intent.SetAvatarURL(ctx, ghost.AvatarMXC); err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to set avatar URL")
+				zerolog.Ctx(ctx).WithLevel(profileErrLevel(err)).Err(err).Msg("Failed to set avatar URL")
 			} else {
 				ghost.AvatarSet = true
 			}
 		}
 		if contactInfoChanged {
 			if err := ghost.Intent.SetExtraProfileMeta(ctx, ghost.getExtraProfileMeta()); err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to set extra profile metadata")
+				zerolog.Ctx(ctx).WithLevel(profileErrLevel(err)).Err(err).Msg("Failed to set extra profile metadata")
 			} else {
 				ghost.ContactInfoSet = true
 			}
 		}
 	}
 	ghost.lastSync = time.Now()
+}
+
+// Knows: a cancelled context (the caller's sync stopped, shutdown) is not a
+// profile failure; the field stays unset and is pushed again next time.
+func profileErrLevel(err error) zerolog.Level {
+	if errors.Is(err, context.Canceled) {
+		return zerolog.DebugLevel
+	}
+	return zerolog.ErrorLevel
 }
 
 func (ghost *Ghost) reconcileProfile(ctx context.Context, current *event.MemberEventContent, updatedProfile *UserInfo) {
