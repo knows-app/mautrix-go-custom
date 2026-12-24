@@ -67,7 +67,7 @@ func TestKnowsHungryProfileSetUpdatesCachedMembers(t *testing.T) {
 		conn := &Connector{AS: as, StateStore: store, Config: &bridgeconfig.Config{}}
 		conn.Bot = as.BotIntent()
 		conn.Config.Homeserver.Software = software
-		return conn, &ASIntent{Connector: conn, UserID: ghost, getIntent: as.Intent}
+		return conn, conn.newASIntent(ghost, as.Intent)
 	}
 	check := func(t *testing.T, conn *Connector, wantAvatar id.ContentURIString, wantName string) {
 		ctx := zerolog.Nop().WithContext(context.Background())

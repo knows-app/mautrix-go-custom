@@ -29,7 +29,7 @@ func TestRoomCreateDoesNotKeepItsContext(t *testing.T) {
 	create := func() weak.Pointer[knowsBigEvent] {
 		evt := &knowsBigEvent{history: make([]byte, 1<<16)}
 		ctx := context.WithValue(env.ctx, contextKeyRemoteEvent, evt)
-		require.NoError(t, env.portal.createMatrixRoomInLoop(ctx, nil, nil, nil))
+		require.NoError(t, env.portal.createMatrixRoomInLoop(ctx, nil, nil, nil, false))
 		return weak.Make(evt)
 	}
 	evt := create()

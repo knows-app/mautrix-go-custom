@@ -8,7 +8,8 @@ package appservice
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net"
@@ -146,6 +147,7 @@ func (as *AppService) handleTransaction(ctx context.Context, id string, txn *Tra
 		}
 	}
 	as.handleEvents(ctx, txn.Events, event.UnknownEventType)
+	as.handleEvents(ctx, txn.BeeperRoomAccountData, event.AccountDataEventType)
 	if txn.DeviceLists != nil {
 		as.handleDeviceLists(ctx, txn.DeviceLists)
 	} else if txn.MSC3202DeviceLists != nil {
@@ -187,12 +189,17 @@ func (as *AppService) handleDeviceLists(ctx context.Context, dl *mautrix.DeviceL
 func (as *AppService) handleEvents(ctx context.Context, evts []*event.Event, defaultTypeClass event.TypeClass) {
 	log := zerolog.Ctx(ctx)
 	for _, evt := range evts {
+		if evt == nil {
+			continue
+		}
 		evt.Mautrix.ReceivedAt = time.Now()
 		if defaultTypeClass != event.UnknownEventType {
 			if defaultTypeClass == event.EphemeralEventType {
 				evt.Mautrix.EventSource = event.SourceEphemeral
 			} else if defaultTypeClass == event.ToDeviceEventType {
 				evt.Mautrix.EventSource = event.SourceToDevice
+			} else if defaultTypeClass == event.AccountDataEventType {
+				evt.Mautrix.EventSource = event.SourceAccountData
 			}
 			evt.Type.Class = defaultTypeClass
 		} else if evt.StateKey != nil {
@@ -270,7 +277,7 @@ func (as *AppService) PostPing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := io.ReadAll(r.Body)
-	if err != nil || len(body) == 0 || !json.Valid(body) {
+	if err != nil || len(body) == 0 || !jsontext.Value(body).IsValid() {
 		mautrix.MNotJSON.WithMessage("Invalid or missing request body").Write(w)
 		return
 	}

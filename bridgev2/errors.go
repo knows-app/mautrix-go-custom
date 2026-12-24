@@ -45,6 +45,7 @@ var ErrDirectMediaNotEnabled = errors.New("direct media is not enabled")
 var ErrPortalIsDeleted = errors.New("portal is deleted")
 var ErrPortalNotFoundInEventHandler = errors.New("portal not found to handle remote event")
 var ErrSplitPortalMigrationFailed = errors.New("failed to migrate to split portals")
+var ErrProxyNotSupported = errors.New("proxy is configured, but the network connector doesn't support proxies")
 var ErrCannotDisableSplitPortals = errors.New("split portals are disabled in the config, but the database has already been migrated to split portals")
 
 // Common message status errors
@@ -53,6 +54,7 @@ var (
 	ErrNoPortal                         error = WrapErrorInStatus(errors.New("room is not a portal")).WithIsCertain(true).WithSendNotice(false)
 	ErrIgnoringReactionFromRelayedUser  error = WrapErrorInStatus(errors.New("ignoring reaction event from relayed user")).WithIsCertain(true).WithSendNotice(false)
 	ErrIgnoringPollFromRelayedUser      error = WrapErrorInStatus(errors.New("ignoring poll event from relayed user")).WithIsCertain(true).WithSendNotice(false)
+	ErrIgnoringButtonFromRelayedUser    error = WrapErrorInStatus(errors.New("ignoring button press event from relayed user")).WithIsCertain(true).WithSendNotice(false)
 	ErrIgnoringDeleteChatRelayedUser    error = WrapErrorInStatus(errors.New("ignoring delete chat event from relayed user")).WithIsCertain(true).WithSendNotice(false)
 	ErrIgnoringAcceptRequestRelayedUser error = WrapErrorInStatus(errors.New("ignoring accept message request event from relayed user")).WithIsCertain(true).WithSendNotice(false)
 	ErrIgnoringBlockUserRelayedUser     error = WrapErrorInStatus(errors.New("ignoring block user request event from relayed user")).WithIsCertain(true).WithSendNotice(false)
@@ -62,9 +64,12 @@ var (
 	ErrLocationMessagesNotAllowed       error = WrapErrorInStatus(errors.New("location messages are not supported here")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported).WithSendNotice(true)
 	ErrEditTargetTooOld                 error = WrapErrorInStatus(errors.New("the message is too old to be edited")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
 	ErrEditTargetTooManyEdits           error = WrapErrorInStatus(errors.New("the message has been edited too many times")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
+	ErrEditFromNonSender                error = WrapErrorInStatus(errors.New("message was sent by a different user")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
 	ErrReactionsNotSupported            error = WrapErrorInStatus(errors.New("this bridge does not support reactions")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
 	ErrPollsNotSupported                error = WrapErrorInStatus(errors.New("this bridge does not support polls")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported).WithSendNotice(true)
 	ErrUnknownPoll                      error = WrapErrorInStatus(errors.New("vote target poll not found")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
+	ErrCommandsNotSupported             error = WrapErrorInStatus(errors.New("this bridge does not support commands")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported).WithSendNotice(true)
+	ErrButtonPressTargetNotFound        error = WrapErrorInStatus(errors.New("button press target not found")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
 	ErrRoomMetadataNotSupported         error = WrapErrorInStatus(errors.New("this bridge does not support changing room metadata")).WithIsCertain(true).WithErrorAsMessage().WithSendNotice(false).WithErrorReason(event.MessageStatusUnsupported)
 	ErrRoomMetadataNotAllowed           error = WrapErrorInStatus(errors.New("changes are not allowed here")).WithIsCertain(true).WithErrorAsMessage().WithSendNotice(false).WithErrorReason(event.MessageStatusUnsupported)
 	ErrRedactionsNotSupported           error = WrapErrorInStatus(errors.New("this bridge does not support deleting messages")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported)
@@ -72,6 +77,7 @@ var (
 	ErrInvalidStateKey                  error = WrapErrorInStatus(errors.New("room metadata state key is unset or non-empty")).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(false)
 	ErrDatabaseError                    error = WrapErrorInStatus(errors.New("database error")).WithMessage("internal database error").WithIsCertain(true).WithSendNotice(true)
 	ErrTargetMessageNotFound            error = WrapErrorInStatus(errors.New("target message not found")).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(false)
+	ErrTargetMessagePending             error = WrapErrorInStatus(errors.New("target message is still being sent")).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(false)
 	ErrUnsupportedMessageType           error = WrapErrorInStatus(errors.New("unsupported message type")).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusUnsupported)
 	ErrUnsupportedMediaType             error = WrapErrorInStatus(errors.New("unsupported media type")).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusUnsupported)
 	ErrUnsupportedViewLimitedType       error = WrapErrorInStatus(errors.New("unsupported view-limited type")).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(true).WithErrorReason(event.MessageStatusUnsupported)
@@ -104,6 +110,21 @@ var (
 // Common login interface errors
 var (
 	ErrInvalidLoginFlowID error = RespError(mautrix.MNotFound.WithMessage("Invalid login flow ID"))
+)
+
+// Common direct media errors
+var (
+	// ErrDirectMediaMessageNotFound can be returned by DirectMediableNetwork.Download when the message referenced by
+	// the media ID isn't in the database. Local bridges can hit this transiently, as the message row is inserted
+	// after the event is sent, so clients may retry on this code while treating other 404s as permanent.
+	ErrDirectMediaMessageNotFound = RespError{ErrCode: "FI.MAU.BRIDGE.MESSAGE_NOT_FOUND", Err: "Message not found", StatusCode: http.StatusNotFound}
+)
+
+// Common start chat errors
+var (
+	// ErrCannotMessageUser can be returned by ResolveIdentifier or CreateChatWithGhost when the remote network
+	// doesn't allow the user to message the target user.
+	ErrCannotMessageUser = RespError{ErrCode: "FI.MAU.BRIDGE.CANNOT_MESSAGE_USER", Err: "You can't message this user", StatusCode: http.StatusForbidden}
 )
 
 // RespError is a class of error that certain network interface methods can return to ensure that the error
@@ -140,6 +161,14 @@ func (re RespError) WithInternalError(err error) RespError {
 	return RespError(mautrix.RespError(re).WithInternalError(err))
 }
 
+func (e RespError) Unwrap() error {
+	return mautrix.RespError(e).Unwrap()
+}
+
+func (re RespError) WithLoginErrorKind(kind mautrix.LoginErrorKind) RespError {
+	return RespError(mautrix.RespError(re).WithLoginErrorKind(kind))
+}
+
 func (re RespError) WithMessage(msg string, args ...any) RespError {
 	return RespError(mautrix.RespError(re).WithMessage(msg, args...))
 }
@@ -154,5 +183,5 @@ func WrapRespErrManual(err error, code string, status int) RespError {
 }
 
 func WrapRespErr(err error, target mautrix.RespError) RespError {
-	return RespError{ErrCode: target.ErrCode, Err: err.Error(), StatusCode: target.StatusCode}
+	return RespError{ErrCode: target.ErrCode, Err: err.Error(), StatusCode: target.StatusCode, LoginErrorKind: target.LoginErrorKind}
 }
