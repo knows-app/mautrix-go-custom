@@ -121,6 +121,7 @@ func (portal *Portal) knowsQueueRemoteEvent(ctx context.Context, evt *portalRemo
 		select {
 		case portal.events <- evt:
 			ov.lock.Unlock()
+			portal.startEventLoop()
 			return EventHandlingResultQueued
 		default:
 		}
@@ -203,6 +204,7 @@ func (portal *Portal) knowsSendFromOverflow(evt portalEvent) bool {
 	}
 	select {
 	case portal.events <- evt:
+		portal.startEventLoop()
 		return true
 	case <-portal.deleted:
 		return false

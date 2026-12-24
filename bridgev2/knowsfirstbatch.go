@@ -121,19 +121,22 @@ func knowsRoomReadyFromContext(ctx context.Context) func() {
 // createMatrixRoomInLoop just created. Without WithKnowsFirstBatch it is
 // doForwardBackfill, unchanged (with KNOWS_BACKWARD_DUE_NOW, the backward task
 // is then made due: knowsInitialForwardBackfill).
-func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *UserLogin, bundle any) {
+// It returns whether the backfilled messages are past the unread threshold (what
+// doForwardBackfill returns); the two-pass path always returns false, so it never
+// archives old rooms.
+func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *UserLogin, bundle any) bool {
 	req := knowsFirstBatchFromContext(ctx)
 	limit := portal.Bridge.Config.Backfill.MaxInitialMessages
 	// Without batch sending the rest could not be written above the first batch: one pass, as upstream.
 	if req == nil || bundle != nil || limit <= KnowsFirstBatchSize || !portal.Bridge.Matrix.GetCapabilities().BatchSending {
-		portal.knowsInitialForwardBackfill(ctx, source, bundle, req != nil)
+		past := portal.knowsInitialForwardBackfill(ctx, source, bundle, req != nil)
 		portal.knowsFirstBatchWritten(source)
 		if req != nil {
 			portal.knowsMakeBackfillTaskDue(ctx, source)
 			req.done()
 		}
 		portal.knowsHistoryDoneAfterForward(ctx, source)
-		return
+		return past
 	}
 	handedOff := false
 	defer func() {
@@ -159,7 +162,8 @@ func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *Us
 		release()
 		portal.knowsMakeBackfillTaskDue(bgCtx, source)
 		portal.knowsHistoryDoneAfterForward(bgCtx, source)
-		return
+		// The two-pass path doesn't archive old rooms.
+		return false
 	}
 	req.answeredEarly.Store(true)
 	release()
@@ -182,6 +186,7 @@ func (portal *Portal) knowsCreateForwardBackfill(ctx context.Context, source *Us
 		portal.knowsMakeBackfillTaskDue(bgCtx, source)
 		portal.knowsHistoryDoneAfterForward(bgCtx, source)
 	}()
+	return false
 }
 
 func (portal *Portal) knowsFirstBatchWritten(source *UserLogin) {
@@ -245,9 +250,8 @@ func (portal *Portal) knowsDoFirstBatch(ctx context.Context, source *UserLogin, 
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to send first batch of forward backfill")
 		reportBackfillFailure(ctx, "forward_send", err)
 		return time.Time{}, true, nil
-	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(resp.Messages[0].Timestamp) &&
-		!portal.isPastUnreadThreshold(resp.Messages) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+	} else {
+		portal.markBackfillReadUpTo(ctx, source, resp)
 	}
 	return resp.Messages[0].Timestamp, more, resp.CompleteCallback
 }
@@ -308,9 +312,9 @@ func (portal *Portal) knowsDoRestOfHistory(ctx context.Context, source *UserLogi
 	if err != nil {
 		log.WithLevel(FailureLogLevel()).Err(err).Msg("Failed to send the rest of the initial history")
 		reportBackfillFailure(ctx, "forward_send", err)
-	} else if !resp.MarkRead && !resp.ReadUpTo.IsZero() && !resp.ReadUpTo.Before(messages[0].Timestamp) &&
-		!portal.isPastUnreadThreshold(messages) && (oldest.IsZero() || resp.ReadUpTo.Before(oldest)) {
-		portal.markBackfillReadUpTo(ctx, source, resp.ReadUpTo)
+	} else if oldest.IsZero() || resp.ReadUpTo.Before(oldest) {
+		resp.Messages = messages
+		portal.markBackfillReadUpTo(ctx, source, resp)
 	}
 }
 

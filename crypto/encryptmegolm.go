@@ -10,13 +10,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 
 	"github.com/rs/zerolog"
 	"github.com/tidwall/gjson"
 	"go.mau.fi/util/exgjson"
+	"go.mau.fi/util/exsync"
 	"go.mau.fi/util/exzerolog"
 
 	"maunium.net/go/mautrix"
@@ -34,7 +36,7 @@ var (
 	NoGroupSession = ErrNoGroupSession
 )
 
-func getRawJSON[T any](content json.RawMessage, path ...string) *T {
+func getRawJSON[T any](content jsontext.Value, path ...string) *T {
 	value := gjson.GetBytes(content, exgjson.Path(path...))
 	if !value.IsObject() {
 		return nil
@@ -47,8 +49,8 @@ func getRawJSON[T any](content json.RawMessage, path ...string) *T {
 	return &result
 }
 
-func getRelatesTo(content any, plaintext json.RawMessage) *event.RelatesTo {
-	contentJSON, ok := content.(json.RawMessage)
+func getRelatesTo(content any, plaintext jsontext.Value) *event.RelatesTo {
+	contentJSON, ok := content.(jsontext.Value)
 	if ok {
 		return getRawJSON[event.RelatesTo](contentJSON, "m.relates_to")
 	}
@@ -64,7 +66,7 @@ func getRelatesTo(content any, plaintext json.RawMessage) *event.RelatesTo {
 }
 
 func getMentions(content any) *event.Mentions {
-	contentJSON, ok := content.(json.RawMessage)
+	contentJSON, ok := content.(jsontext.Value)
 	if ok {
 		return getRawJSON[event.Mentions](contentJSON, "m.mentions")
 	}
@@ -82,7 +84,7 @@ func getMentions(content any) *event.Mentions {
 type rawMegolmEvent struct {
 	RoomID   id.RoomID  `json:"room_id"`
 	Type     event.Type `json:"type"`
-	StateKey *string    `json:"state_key,omitempty"`
+	StateKey *string    `json:"state_key,omitzero"`
 	Content  any        `json:"content"`
 }
 
@@ -395,9 +397,14 @@ func (mach *OlmMachine) addMegolmSessionRecipient(ctx context.Context, device *i
 }
 
 func (mach *OlmMachine) encryptAndSendGroupSession(ctx context.Context, session *OutboundGroupSession, olmSessions map[id.UserID]map[id.DeviceID]deviceSessionWrapper) error {
-	mach.olmLock.Lock()
-	defer mach.olmLock.Unlock()
 	log := zerolog.Ctx(ctx)
+	if _, err := mach.GetOwnCrossSigningPublicKeys(ctx); err != nil {
+		log.Err(err).Msg("Failed to get own cross-signing public keys")
+	}
+
+	mach.olmLock.Lock()
+	unlockOlm := exsync.SimpleOnceFunc(mach.olmLock.Unlock)
+	defer unlockOlm()
 	log.Trace().Msg("Encrypting group session for all found devices")
 	deviceCount := 0
 	toDevice := &mautrix.ReqSendToDevice{Messages: make(map[id.UserID]map[id.DeviceID]*event.Content)}
@@ -418,6 +425,8 @@ func (mach *OlmMachine) encryptAndSendGroupSession(ctx context.Context, session 
 		}
 		logUsers.Dict(string(userID), logDevices)
 	}
+
+	unlockOlm()
 
 	log.Debug().
 		Int("device_count", deviceCount).
