@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors" // Knows
 	"fmt"
 	"maps"
 	"net/http"
@@ -126,7 +127,7 @@ func (a *Avatar) Reupload(ctx context.Context, intent MatrixAPI, currentHash [32
 	}
 	data, err := a.Get(ctx)
 	if err != nil {
-		return "", [32]byte{}, err
+		return "", [32]byte{}, knowsAvatarFetchError{err} // Knows: a platform-side avatar fetch failure is logged at warn
 	}
 	hash := sha256.Sum256(data)
 	if hash == currentHash && currentMXC != "" {
@@ -140,6 +141,12 @@ func (a *Avatar) Reupload(ctx context.Context, intent MatrixAPI, currentHash [32
 	}
 	return uri, hash, nil
 }
+
+// Knows: marks an error from the network connector's avatar Get callback, so callers can tell it from a homeserver upload error.
+type knowsAvatarFetchError struct{ err error }
+
+func (e knowsAvatarFetchError) Error() string { return e.err.Error() } // Knows
+func (e knowsAvatarFetchError) Unwrap() error { return e.err }         // Knows
 
 type UserInfo struct {
 	Identifiers  []string
@@ -181,7 +188,11 @@ func (ghost *Ghost) prepareAvatar(ctx context.Context, avatar *Avatar) (changed,
 		newMXC, newHash, err := avatar.Reupload(ctx, ghost.Intent, ghost.AvatarHash, ghost.AvatarMXC)
 		if err != nil {
 			ghost.AvatarSet = false
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to reupload avatar")
+			level := zerolog.ErrorLevel // Knows
+			if _, ok := errors.AsType[knowsAvatarFetchError](err); ok {
+				level = zerolog.WarnLevel
+			} // Knows: platform fetch failure is a warning
+			zerolog.Ctx(ctx).WithLevel(level).Err(err).Msg("Failed to reupload avatar")
 			return true, false
 		} else if newHash == ghost.AvatarHash && ghost.AvatarMXC != "" && ghost.AvatarSet {
 			return true, false
