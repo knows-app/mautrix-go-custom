@@ -3065,7 +3065,13 @@ func (portal *Portal) sendRemoteEventToMatrix(
 ) (*mautrix.RespSendEvent, error) {
 	portal.cutOffLongMessage(ctx, content)
 	retryContent := *content
+	knowsEnsureTxnID(extra) // Knows: fixed txn id so a retry can't duplicate
 	resp, err := intent.SendMessage(ctx, portal.MXID, eventType, content, extra)
+	if err != nil && knowsIsHomeserverInternalError(err) && knowsWaitRetry(ctx) { // Knows: retry once on homeserver 500
+		zerolog.Ctx(ctx).Warn().Int("status", 500).Msg("Retrying Matrix send after homeserver internal error")
+		retryContentKnows := retryContent
+		resp, err = intent.SendMessage(ctx, portal.MXID, eventType, &retryContentKnows, extra)
+	}
 	if err == nil || source == nil {
 		return resp, err
 	}
