@@ -3875,6 +3875,12 @@ func (portal *Portal) sendConvertedReaction(
 	emojiID networkid.EmojiID, emoji string, ts time.Time, dbMetadata any, extraContent map[string]any,
 	logContext func(*zerolog.Event) *zerolog.Event,
 ) EventHandlingResult {
+	// Knows: only handleRemoteReaction passes a nil logContext, and its result goes to reportReceiveFailure;
+	// the line next to that report uses FailureLogLevel, so one cause is one issue (see failurereport.go).
+	failLevel := zerolog.ErrorLevel
+	if logContext == nil {
+		failLevel = FailureLogLevel()
+	}
 	if logContext == nil {
 		logContext = func(e *zerolog.Event) *zerolog.Event {
 			return e
@@ -3908,7 +3914,7 @@ func (portal *Portal) sendConvertedReaction(
 		ReactionMeta: dbReaction,
 	})
 	if err != nil {
-		logContext(log.Err(err)).Msg("Failed to send reaction to Matrix")
+		logContext(log.WithLevel(failLevel).Err(err)).Msg("Failed to send reaction to Matrix")
 		return EventHandlingResultFailed.WithError(err)
 	}
 	logContext(log.Debug()).
