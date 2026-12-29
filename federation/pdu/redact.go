@@ -4,8 +4,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//go:build goexperiment.jsonv2 || go1.27
-
 package pdu
 
 import (
@@ -99,6 +97,7 @@ func (pdu *PDU) Redact(roomVersion id.RoomVersion) *PDU {
 	pdu.Unknown = nil
 	pdu.Unsigned = nil
 	pdu.Sticky = nil
+	pdu.UnstableSticky = nil
 	if roomVersion.UpdatedRedactionRules() {
 		pdu.DeprecatedPrevState = nil
 		pdu.DeprecatedOrigin = nil

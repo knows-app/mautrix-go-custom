@@ -6,7 +6,9 @@ package mautrix
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -110,8 +112,9 @@ type Client struct {
 
 	RequestRetryTrigger *exsync.Event
 
-	SyncPresence event.Presence
-	SyncTraceLog bool
+	SyncPresence    event.Presence
+	SyncTraceLog    bool
+	RequestTraceLog bool
 
 	StreamSyncMinAge time.Duration
 
@@ -363,6 +366,7 @@ const (
 	MaxAttemptsContextKey
 	SyncTokenContextKey
 	oauthReqContextKey
+	defaultMaxAttemptsContextKey
 )
 
 func (cli *Client) RequestStart(req *http.Request) {
@@ -393,6 +397,8 @@ func (cli *Client) LogRequestDone(req *http.Request, resp *http.Response, err er
 			AnErr("body_parse_err", handlerErr)
 	} else if cli.SyncTraceLog && strings.HasSuffix(req.URL.Path, "/_matrix/client/v3/sync") {
 		evt = zerolog.Ctx(req.Context()).Trace()
+	} else if cli.RequestTraceLog && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		evt = zerolog.Ctx(req.Context()).Trace()
 	} else {
 		evt = zerolog.Ctx(req.Context()).Debug()
 	}
@@ -418,7 +424,7 @@ func (cli *Client) LogRequestDone(req *http.Request, resp *http.Response, err er
 	}
 	if body := req.Context().Value(LogBodyContextKey); body != nil {
 		switch typedLogBody := body.(type) {
-		case json.RawMessage:
+		case jsontext.Value:
 			evt.RawJSON("req_body", typedLogBody)
 		case string:
 			evt.Str("req_body", typedLogBody)
@@ -491,12 +497,14 @@ func (params *FullRequest) compileRequest(ctx context.Context) (*http.Request, e
 		} else if len(jsonStr) > 32768 {
 			logBody = fmt.Sprintf("<large content omitted (%d bytes)>", len(jsonStr))
 		} else {
-			logBody = json.RawMessage(jsonStr)
+			logBody = jsontext.Value(jsonStr)
 		}
 		reqBody = bytes.NewReader(jsonStr)
 		reqLen = int64(len(jsonStr))
 	} else if params.RequestBytes != nil {
-		if params.Headers.Get("Content-Type") == "application/x-www-form-urlencoded" && len(params.RequestBytes) < 4196 {
+		if params.SensitiveContent && !logSensitiveContent {
+			logBody = "<sensitive content omitted>"
+		} else if params.Headers.Get("Content-Type") == "application/x-www-form-urlencoded" && len(params.RequestBytes) < 4196 {
 			logBody = string(params.RequestBytes)
 		} else {
 			logBody = fmt.Sprintf("<%d bytes>", len(params.RequestBytes))
@@ -520,7 +528,7 @@ func (params *FullRequest) compileRequest(ctx context.Context) (*http.Request, e
 		}
 	} else if params.Method != http.MethodGet && params.Method != http.MethodHead {
 		params.RequestJSON = struct{}{}
-		logBody = json.RawMessage("{}")
+		logBody = jsontext.Value("{}")
 		reqBody = bytes.NewReader([]byte("{}"))
 		reqLen = 2
 	}
@@ -561,6 +569,7 @@ func (cli *Client) MakeFullRequestWithResp(ctx context.Context, params FullReque
 			params.MaxAttempts = maxAttempts
 		} else {
 			params.MaxAttempts = 1 + cli.DefaultHTTPRetries
+			ctx = context.WithValue(ctx, defaultMaxAttemptsContextKey, true)
 		}
 	}
 	if params.BackoffDuration == 0 {
@@ -660,14 +669,15 @@ func (cli *Client) doRetry(
 		Int("retry_in_seconds", int(backoff.Seconds())).
 		Msg("Request failed, retrying")
 
-	// if this was due to our RequestRetryTrigger then just retry immediately
+	// if this was due to our RequestRetryTrigger then just retry immediately without using up a retry,
 	// the req.Context() will still be live, otherwise do a normal backoff
-	if !errors.Is(cause, ErrContextCancelRetry) {
-		select {
-		case <-time.After(backoff):
-		case <-req.Context().Done():
-			return nil, nil, req.Context().Err()
-		}
+	if errors.Is(cause, ErrContextCancelRetry) {
+		return cli.executeCompiledRequest(origCtx, req, retries, backoff, responseJSON, handler, dontReadResponse, sizeLimit, client)
+	}
+	select {
+	case <-time.After(backoff):
+	case <-req.Context().Done():
+		return nil, nil, req.Context().Err()
 	}
 	return cli.executeCompiledRequest(origCtx, req, retries-1, backoff*2, responseJSON, handler, dontReadResponse, sizeLimit, client)
 }
@@ -722,7 +732,7 @@ func streamResponse(req *http.Request, res *http.Response, responseJSON any, lim
 		return nil, ErrBodyReadReachedLimit
 	} else if _, err = file.Seek(0, 0); err != nil {
 		return nil, fmt.Errorf("failed to seek to beginning of response file: %w", err)
-	} else if err = json.NewDecoder(file).Decode(responseJSON); err != nil {
+	} else if err = json.UnmarshalRead(file, responseJSON); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response body to file: %w", err)
 	} else {
 		return nil, nil
@@ -902,9 +912,10 @@ func (cli *Client) executeCompiledRequest(
 		if errors.Is(attemptCause, ErrContextCancelRetry) {
 			retryCause = attemptCause
 		}
-		canRetry := !errors.Is(err, context.Canceled) ||
-			errors.Is(attemptCause, ErrContextCancelRetry)
-		if retries > 0 && canRetry {
+		// Requests that explicitly asked for a single attempt aren't replayed on a retry trigger either.
+		retryTriggered := errors.Is(attemptCause, ErrContextCancelRetry) &&
+			(retries > 0 || origCtx.Value(defaultMaxAttemptsContextKey) != nil)
+		if retryTriggered || (retries > 0 && !errors.Is(err, context.Canceled)) {
 			return cli.doRetry(
 				origCtx, req, retryCause, retries, backoff, responseJSON, handler, dontReadResponse, sizeLimit, client,
 			)
@@ -976,6 +987,7 @@ type ReqSync struct {
 	UseStateAfter   bool
 	BeeperStreaming bool
 	Client          *http.Client
+	ResponseHandler ClientResponseHandler
 }
 
 func (req *ReqSync) BuildQuery() map[string]string {
@@ -1014,7 +1026,9 @@ func (cli *Client) FullSyncRequest(ctx context.Context, req ReqSync) (resp *Resp
 		// We don't want automatic retries for SyncRequest, the Sync() wrapper handles those.
 		MaxAttempts: 1,
 	}
-	if req.StreamResponse {
+	if req.ResponseHandler != nil {
+		fullReq.Handler = req.ResponseHandler
+	} else if req.StreamResponse {
 		fullReq.Handler = streamResponse
 	}
 	start := time.Now()
@@ -1228,6 +1242,9 @@ func (cli *Client) Versions(ctx context.Context) (resp *RespVersions, err error)
 func (cli *Client) Capabilities(ctx context.Context) (resp *RespCapabilities, err error) {
 	urlPath := cli.BuildClientURL("v3", "capabilities")
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	if err == nil && resp != nil && resp.Capabilities == nil {
+		resp.Capabilities = &Capabilities{}
+	}
 	return
 }
 
@@ -1500,10 +1517,11 @@ func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, event
 	if req.MeowEventID != "" {
 		queryParams["fi.mau.event_id"] = req.MeowEventID.String()
 	}
-	if req.UnstableDelay > 0 {
+	useStableDelay := req.UnstableDelay > 0 && cli.useStableDelayedEvents()
+	if req.UnstableDelay > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4140.delay"] = strconv.FormatInt(req.UnstableDelay.Milliseconds(), 10)
 	}
-	if req.UnstableStickyDuration > 0 {
+	if req.UnstableStickyDuration > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4354.sticky_duration_ms"] = strconv.FormatInt(req.UnstableStickyDuration.Milliseconds(), 10)
 	}
 
@@ -1523,9 +1541,45 @@ func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, event
 		}
 	}
 
+	if useStableDelay {
+		return cli.scheduleDelayedEvent(ctx, roomID, eventType, nil, txnID, contentJSON, req, queryParams)
+	}
+
 	urlData := ClientURLPath{"v3", "rooms", roomID, "send", eventType.String(), txnID}
 	urlPath := cli.BuildURLWithQuery(urlData, queryParams)
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, contentJSON, &resp)
+	return
+}
+
+// useStableDelayedEvents returns whether delayed events should use the endpoints of the merged MSC4140,
+// rather than the query parameter of its earlier unstable version.
+func (cli *Client) useStableDelayedEvents() bool {
+	return cli.SpecVersions.Supports(FeatureStableDelayedEvents) || !cli.SpecVersions.Supports(FeatureUnstableDelayedEvents)
+}
+
+// scheduleDelayedEvent schedules an event with the delayed event endpoint of the merged MSC4140.
+func (cli *Client) scheduleDelayedEvent(
+	ctx context.Context,
+	roomID id.RoomID,
+	eventType event.Type,
+	stateKey *string,
+	txnID string,
+	contentJSON any,
+	req ReqSendEvent,
+	queryParams map[string]string,
+) (resp *RespSendEvent, err error) {
+	if txnID == "" {
+		txnID = cli.TxnID()
+	}
+	body := &ReqScheduleDelayedEvent{
+		DelayMS:                req.UnstableDelay.Milliseconds(),
+		StateKey:               stateKey,
+		Content:                contentJSON,
+		UnstableStickyDuration: req.UnstableStickyDuration.Milliseconds(),
+	}
+	urlData := ClientURLPath{"v3", "rooms", roomID, "delayed_event", eventType.String(), txnID}
+	urlPath := cli.BuildURLWithQuery(urlData, queryParams)
+	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, body, &resp)
 	return
 }
 
@@ -1537,21 +1591,26 @@ func (cli *Client) SendStateEvent(ctx context.Context, roomID id.RoomID, eventTy
 		req = extra[0]
 	}
 
+	useStableDelay := req.UnstableDelay > 0 && cli.useStableDelayedEvents()
 	queryParams := map[string]string{}
 	if req.MeowEventID != "" {
 		queryParams["fi.mau.event_id"] = req.MeowEventID.String()
 	}
-	if req.TransactionID != "" {
+	if req.TransactionID != "" && !useStableDelay {
 		queryParams["fi.mau.transaction_id"] = req.TransactionID
 	}
-	if req.UnstableDelay > 0 {
+	if req.UnstableDelay > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4140.delay"] = strconv.FormatInt(req.UnstableDelay.Milliseconds(), 10)
 	}
-	if req.UnstableStickyDuration > 0 {
+	if req.UnstableStickyDuration > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4354.sticky_duration_ms"] = strconv.FormatInt(req.UnstableStickyDuration.Milliseconds(), 10)
 	}
 	if req.Timestamp > 0 {
 		queryParams["ts"] = strconv.FormatInt(req.Timestamp, 10)
+	}
+
+	if useStableDelay {
+		return cli.scheduleDelayedEvent(ctx, roomID, eventType, &stateKey, req.TransactionID, contentJSON, req, queryParams)
 	}
 
 	urlData := ClientURLPath{"v3", "rooms", roomID, "state", eventType.String(), stateKey}
@@ -1600,7 +1659,13 @@ func (cli *Client) DelayedEvents(ctx context.Context, req *ReqDelayedEvents) (re
 	return
 }
 
+// UpdateDelayedEvent restarts, sends or cancels a delayed event (MSC4140).
 func (cli *Client) UpdateDelayedEvent(ctx context.Context, req *ReqUpdateDelayedEvent) (resp *RespUpdateDelayedEvent, err error) {
+	if cli.useStableDelayedEvents() {
+		urlPath := cli.BuildClientURL("v1", "delayed_events", req.DelayID, req.Action)
+		_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, struct{}{}, &resp)
+		return
+	}
 	urlPath := cli.BuildClientURL("unstable", "org.matrix.msc4140", "delayed_events", req.DelayID)
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
@@ -1909,18 +1974,18 @@ func parseRoomStateArray(req *http.Request, res *http.Response, responseJSON any
 	response := make(RoomStateMap)
 	responsePtr := responseJSON.(*map[event.Type]map[string]*event.Event)
 	*responsePtr = response
-	dec := json.NewDecoder(io.LimitReader(res.Body, limit))
+	dec := jsontext.NewDecoder(io.LimitReader(res.Body, limit))
 
-	arrayStart, err := dec.Token()
+	arrayStart, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
-	} else if arrayStart != json.Delim('[') {
-		return nil, fmt.Errorf("expected array start, got %+v", arrayStart)
+	} else if arrayStart.Kind() != jsontext.KindBeginArray {
+		return nil, fmt.Errorf("expected array start, got %s", arrayStart.Kind())
 	}
 
-	for i := 1; dec.More(); i++ {
+	for i := 1; dec.PeekKind() != jsontext.KindEndArray; i++ {
 		var evt *event.Event
-		err = dec.Decode(&evt)
+		err = json.UnmarshalDecode(dec, &evt)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse state array item #%d: %v", i, err)
 		}
@@ -1934,11 +1999,11 @@ func parseRoomStateArray(req *http.Request, res *http.Response, responseJSON any
 		subMap[*evt.StateKey] = evt
 	}
 
-	arrayEnd, err := dec.Token()
+	arrayEnd, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
-	} else if arrayEnd != json.Delim(']') {
-		return nil, fmt.Errorf("expected array end, got %+v", arrayStart)
+	} else if arrayEnd.Kind() != jsontext.KindEndArray {
+		return nil, fmt.Errorf("expected array end, got %s", arrayEnd.Kind())
 	}
 	return nil, nil
 }
@@ -2331,10 +2396,12 @@ func (cli *Client) UploadMedia(ctx context.Context, data ReqUploadMedia) (*RespM
 // GetURLPreview asks the homeserver to fetch a preview for a given URL.
 //
 // See https://spec.matrix.org/v1.2/client-server-api/#get_matrixmediav3preview_url
-func (cli *Client) GetURLPreview(ctx context.Context, url string) (*RespPreviewURL, error) {
-	reqURL := cli.BuildURLWithQuery(ClientURLPath{"v1", "media", "preview_url"}, map[string]string{
-		"url": url,
-	})
+func (cli *Client) GetURLPreview(ctx context.Context, url string, persistAssets bool) (*RespPreviewURL, error) {
+	query := map[string]string{"url": url}
+	if persistAssets {
+		query["uk.timedout.msc4586.persist_assets"] = "true"
+	}
+	reqURL := cli.BuildURLWithQuery(ClientURLPath{"v1", "media", "preview_url"}, query)
 	var output RespPreviewURL
 	_, err := cli.MakeRequest(ctx, http.MethodGet, reqURL, nil, &output)
 	return &output, err
@@ -2597,6 +2664,12 @@ func (cli *Client) SetReadMarkers(ctx context.Context, roomID id.RoomID, content
 	return
 }
 
+func (cli *Client) BeeperBatchArchive(ctx context.Context, roomIDs ...id.RoomID) (err error) {
+	urlPath := cli.BuildClientURL("unstable", "com.beeper.inbox", "batch_archive")
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqBeeperBatchArchive{RoomIDs: roomIDs}, nil)
+	return
+}
+
 func (cli *Client) SetBeeperInboxState(ctx context.Context, roomID id.RoomID, content *ReqSetBeeperInboxState) (err error) {
 	urlPath := cli.BuildClientURL("unstable", "com.beeper.inbox", "user", cli.UserID, "rooms", roomID, "inbox_state")
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, content, nil)
@@ -2605,7 +2678,7 @@ func (cli *Client) SetBeeperInboxState(ctx context.Context, roomID id.RoomID, co
 
 func (cli *Client) AddTag(ctx context.Context, roomID id.RoomID, tag event.RoomTag, order float64) error {
 	return cli.AddTagWithCustomData(ctx, roomID, tag, &event.TagMetadata{
-		Order: json.Number(strconv.FormatFloat(order, 'e', -1, 64)),
+		Order: jsonv1.Number(strconv.FormatFloat(order, 'e', -1, 64)),
 	})
 }
 
@@ -2647,40 +2720,53 @@ func (cli *Client) TurnServer(ctx context.Context) (resp *RespTurnServer, err er
 	return
 }
 
+// RTCTransports returns the MatrixRTC transports the homeserver supports, preferring the stable endpoint.
+// The response always has both Transports and RTCTransports filled, whichever endpoint was used.
 func (cli *Client) RTCTransports(ctx context.Context) (resp *RespRTCTransports, err error) {
 	var urlPath string
-	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
-		urlPath = cli.BuildClientURL("unstable", "org.matrix.msc4143", "rtc", "transports")
-	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+	if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
 		urlPath = cli.BuildClientURL("v1", "rtc", "transports")
+	} else if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
+		urlPath = cli.BuildClientURL("unstable", "org.matrix.msc4143", "rtc", "transports")
 	} else {
 		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	if resp != nil {
+		if len(resp.Transports) == 0 {
+			resp.Transports = resp.RTCTransports
+		} else if len(resp.RTCTransports) == 0 {
+			resp.RTCTransports = resp.Transports
+		}
+	}
 	return
 }
 
+func (cli *Client) rtcLivekitURL(endpoint string) (string, error) {
+	if cli.SpecVersions.Supports(FeatureStableLivekitRTC) {
+		return cli.BuildClientURL("v1", "rtc", "livekit", endpoint), nil
+	} else if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) || cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+		return cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", endpoint), nil
+	}
+	return "", fmt.Errorf("server does not advertise MatrixRTC support")
+}
+
+// RTCLivekitGetToken gets a LiveKit token for a MatrixRTC slot (MSC4195), preferring the stable endpoint.
 func (cli *Client) RTCLivekitGetToken(ctx context.Context, req *ReqRTCLivekitGetToken) (resp *RespRTCLivekitGetToken, err error) {
-	var urlPath string
-	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
-		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "get_token")
-	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
-		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "get_token")
-	} else {
-		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	urlPath, err := cli.rtcLivekitURL("get_token")
+	if err != nil {
+		return nil, err
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
 }
 
+// RTCLivekitDelegateDelayedLeave hands a delayed leave event to the homeserver to restart
+// while the member is connected to the SFU (MSC4195), preferring the stable endpoint.
 func (cli *Client) RTCLivekitDelegateDelayedLeave(ctx context.Context, req *ReqRTCLivekitDelegateDelayedLeave) (resp *RespRTCLivekitDelegateDelayedLeave, err error) {
-	var urlPath string
-	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
-		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "delegate_delayed_leave")
-	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
-		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "delegate_delayed_leave")
-	} else {
-		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	urlPath, err := cli.rtcLivekitURL("delegate_delayed_leave")
+	if err != nil {
+		return nil, err
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
@@ -2914,14 +3000,22 @@ func (cli *Client) SetDeviceInfo(ctx context.Context, deviceID id.DeviceID, req 
 }
 
 func (cli *Client) DeleteDevice(ctx context.Context, deviceID id.DeviceID, req *ReqDeleteDevice[any]) error {
-	urlPath := cli.BuildClientURL("v3", "devices", deviceID)
-	_, err := cli.MakeRequest(ctx, http.MethodDelete, urlPath, req, nil)
+	_, err := cli.MakeFullRequest(ctx, FullRequest{
+		Method:           http.MethodDelete,
+		URL:              cli.BuildClientURL("v3", "devices", deviceID),
+		RequestJSON:      req,
+		SensitiveContent: req.Auth != nil,
+	})
 	return err
 }
 
 func (cli *Client) DeleteDevices(ctx context.Context, req *ReqDeleteDevices[any]) error {
-	urlPath := cli.BuildClientURL("v3", "delete_devices")
-	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, req, nil)
+	_, err := cli.MakeFullRequest(ctx, FullRequest{
+		Method:           http.MethodPost,
+		URL:              cli.BuildClientURL("v3", "delete_devices"),
+		RequestJSON:      req,
+		SensitiveContent: req.Auth != nil,
+	})
 	return err
 }
 

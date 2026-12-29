@@ -23,13 +23,14 @@ import (
 )
 
 var (
-	ErrMismatchingDeviceID   = errors.New("mismatching device ID in parameter and keys object")
-	ErrMismatchingUserID     = errors.New("mismatching user ID in parameter and keys object")
-	ErrMismatchingSigningKey = errors.New("received update for device with different signing key")
-	ErrNoSigningKeyFound     = errors.New("didn't find ed25519 signing key")
-	ErrNoIdentityKeyFound    = errors.New("didn't find curve25519 identity key")
-	ErrInvalidKeySignature   = errors.New("invalid signature on device keys")
-	ErrUserNotTracked        = errors.New("user is not tracked")
+	ErrMismatchingDeviceID    = errors.New("mismatching device ID in parameter and keys object")
+	ErrMismatchingUserID      = errors.New("mismatching user ID in parameter and keys object")
+	ErrMismatchingSigningKey  = errors.New("received update for device with different signing key")
+	ErrMismatchingIdentityKey = errors.New("received update for device with different identity key")
+	ErrNoSigningKeyFound      = errors.New("didn't find ed25519 signing key")
+	ErrNoIdentityKeyFound     = errors.New("didn't find curve25519 identity key")
+	ErrInvalidKeySignature    = errors.New("invalid signature on device keys")
+	ErrUserNotTracked         = errors.New("user is not tracked")
 )
 
 // Deprecated: use variables prefixed with Err
@@ -147,6 +148,9 @@ func (mach *OlmMachine) storeDeviceSelfSignatures(ctx context.Context, userID id
 	log := zerolog.Ctx(ctx)
 	deviceKeys := resp.DeviceKeys[userID][deviceID]
 	for signerUserID, signerKeys := range deviceKeys.Signatures {
+		if signerUserID != userID {
+			continue
+		}
 		for signerKey, signature := range signerKeys {
 			// verify and save self-signing key signature for each device
 			if selfSignKeys, ok := resp.SelfSigningKeys[signerUserID]; ok {
@@ -184,6 +188,9 @@ func (mach *OlmMachine) storeDeviceSelfSignatures(ctx context.Context, userID id
 				}
 			}
 			// save signature of device made by its own device signing key
+			if signerKey != id.NewKeyID(id.KeyAlgorithmEd25519, deviceID.String()) {
+				continue
+			}
 			if signKey, ok := deviceKeys.Keys[id.DeviceKeyID(signerKey)]; ok {
 				err := mach.CryptoStore.PutSignature(ctx, userID, id.Ed25519(signKey), signerUserID, id.Ed25519(signKey), signature)
 				if err != nil {
@@ -220,6 +227,7 @@ func (mach *OlmMachine) FetchKeys(ctx context.Context, users []id.UserID, includ
 		req.DeviceKeys[userID] = mautrix.DeviceIDList{}
 	}
 	log.Debug().Array("users", exzerolog.ArrayOfStrs(users)).Msg("Querying keys for users")
+	publishCounter := mach.ownCrossSigningPublishCounter.Load()
 	resp, err := mach.Client.QueryKeys(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query keys: %w", err)
@@ -255,7 +263,9 @@ func (mach *OlmMachine) FetchKeys(ctx context.Context, users []id.UserID, includ
 			}
 			if newDevice != nil {
 				newDevices[deviceID] = newDevice
-				mach.storeDeviceSelfSignatures(ctx, userID, deviceID, resp)
+				if err == nil {
+					mach.storeDeviceSelfSignatures(ctx, userID, deviceID, resp)
+				}
 				if !existed {
 					// New device, always mark as changed so megolm keys are reset even if
 					// the total count stays the same (e.g. one device added and one removed).
@@ -304,9 +314,9 @@ func (mach *OlmMachine) FetchKeys(ctx context.Context, users []id.UserID, includ
 			Msg("Didn't get any keys for user")
 	}
 
-	mach.storeCrossSigningKeys(ctx, resp.MasterKeys, resp.DeviceKeys)
-	mach.storeCrossSigningKeys(ctx, resp.SelfSigningKeys, resp.DeviceKeys)
-	mach.storeCrossSigningKeys(ctx, resp.UserSigningKeys, resp.DeviceKeys)
+	mach.storeCrossSigningKeys(ctx, resp.MasterKeys, resp.DeviceKeys, publishCounter)
+	mach.storeCrossSigningKeys(ctx, resp.SelfSigningKeys, resp.DeviceKeys, publishCounter)
+	mach.storeCrossSigningKeys(ctx, resp.UserSigningKeys, resp.DeviceKeys, publishCounter)
 
 	return data, nil
 }
@@ -357,16 +367,15 @@ func (mach *OlmMachine) validateDevice(userID id.UserID, deviceID id.DeviceID, d
 	}
 
 	if existing != nil && existing.SigningKey != signingKey {
-		existing.Trust = id.TrustStateDeviceKeyMismatch
+		if existing.Trust != id.TrustStateBlacklisted {
+			existing.Trust = id.TrustStateDeviceKeyMismatch
+		}
 		return existing, fmt.Errorf("%w (expected %s, got %s)", ErrMismatchingSigningKey, existing.SigningKey, signingKey)
 	} else if existing != nil && existing.IdentityKey != identityKey {
-		mach.Log.Warn().
-			Stringer("user_id", userID).
-			Stringer("device_id", deviceID).
-			Stringer("signing_key", signingKey).
-			Stringer("old_identity_key", existing.IdentityKey).
-			Stringer("new_identity_key", identityKey).
-			Msg("Identity key change detected. This will likely be forbidden in the future")
+		if existing.Trust != id.TrustStateBlacklisted {
+			existing.Trust = id.TrustStateDeviceKeyMismatch
+		}
+		return existing, fmt.Errorf("%w (expected %s, got %s)", ErrMismatchingIdentityKey, existing.IdentityKey, identityKey)
 	}
 
 	ok, err := signatures.VerifySignatureJSON(deviceKeys, userID, deviceID.String(), signingKey)

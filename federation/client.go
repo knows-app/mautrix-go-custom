@@ -9,7 +9,8 @@ package federation
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -45,9 +46,10 @@ type Client struct {
 
 func NewClient(serverName string, key *SigningKey, cache ResolutionCache, httpSettings exhttp.ClientSettings) *Client {
 	dialer := &net.Dialer{Timeout: httpSettings.DialTimeout}
+	srt := NewServerResolvingTransport(cache, dialer.DialContext, httpSettings)
 	c := &Client{
 		HTTP: &http.Client{
-			Transport: NewServerResolvingTransport(cache, dialer.DialContext, httpSettings),
+			Transport: srt,
 			Timeout:   httpSettings.GlobalTimeout,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				// Federation requests do not allow redirects.
@@ -72,6 +74,7 @@ func NewClient(serverName string, key *SigningKey, cache ResolutionCache, httpSe
 		return nil
 	}
 	dialer.ControlContext = c.controlConn
+	srt.ResolveOpts = &ResolveServerNameOpts{HTTPClient: c.ExtHTTP}
 	return c
 }
 
@@ -88,7 +91,7 @@ var ErrMismatchingServerName = errors.New("mismatching server name")
 
 func (c *Client) ServerKeys(ctx context.Context, serverName string) (resp *ServerKeyResponse, err error) {
 	err = c.MakeRequest(ctx, serverName, false, http.MethodGet, KeyURLPath{"v2", "server"}, nil, &resp)
-	if err == nil && resp.ServerName != serverName {
+	if err == nil && resp != nil && resp.ServerName != serverName {
 		err = fmt.Errorf("%w: %q != %q", ErrMismatchingServerName, serverName, resp.ServerName)
 	}
 	return
@@ -99,8 +102,8 @@ func (c *Client) QueryKeys(ctx context.Context, serverName string, req *ReqQuery
 	return
 }
 
-type PDU = json.RawMessage
-type EDU = json.RawMessage
+type PDU = jsontext.Value
+type EDU = jsontext.Value
 
 type ReqSendTransaction struct {
 	Destination string `json:"destination"`
@@ -286,17 +289,18 @@ type RespOpenIDUserInfo struct {
 }
 
 func (c *Client) GetOpenIDUserInfo(ctx context.Context, serverName, accessToken string) (resp *RespOpenIDUserInfo, err error) {
+	resp = &RespOpenIDUserInfo{}
 	_, _, err = c.MakeFullRequest(ctx, RequestParams{
 		ServerName:   serverName,
 		Method:       http.MethodGet,
 		Path:         URLPath{"v1", "openid", "userinfo"},
 		Query:        url.Values{"access_token": {accessToken}},
-		ResponseJSON: &resp,
+		ResponseJSON: resp,
 	})
-	if resp != nil && resp.Sub.Homeserver() != serverName {
-		if err == nil {
-			err = fmt.Errorf("user ID %s does not belong to server %s", resp.Sub, serverName)
-		}
+	if err != nil {
+		resp = nil
+	} else if resp.Sub.Homeserver() != serverName {
+		err = fmt.Errorf("user ID %s does not belong to server %s", resp.Sub, serverName)
 		resp = nil
 	}
 	return
@@ -514,6 +518,10 @@ func (c *Client) MakeFullRequest(ctx context.Context, params RequestParams) (bod
 		c.logRequestDone(req, resp, err, dur, params.ServerName)
 	}()
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = loggableURL(req.URL)
+		}
 		return nil, nil, mautrix.HTTPError{
 			Request:  req,
 			Response: resp,
@@ -585,7 +593,7 @@ func (c *Client) logRequestDone(req *http.Request, resp *http.Response, err erro
 	evt = zerolog.Ctx(req.Context()).WithLevel(logLevel).
 		Str("dest_server_name", serverName).
 		Str("method", req.Method).
-		Str("url", req.URL.String()).
+		Str("url", loggableURL(req.URL)).
 		Dur("duration", duration)
 	if resp != nil {
 		evt.Int("status_code", resp.StatusCode).
@@ -604,6 +612,17 @@ func (c *Client) logRequestDone(req *http.Request, resp *http.Response, err erro
 	}
 }
 
+func loggableURL(u *url.URL) string {
+	q := u.Query()
+	if !q.Has("access_token") {
+		return u.String()
+	}
+	q.Set("access_token", "REDACTED")
+	redacted := *u
+	redacted.RawQuery = q.Encode()
+	return redacted.String()
+}
+
 var ErrNotConfiguredForAuth = errors.New("client not configured for authentication")
 var ErrServerNameFiltered = errors.New("refusing to make a request")
 
@@ -619,7 +638,7 @@ func (c *Client) compileRequest(ctx context.Context, params RequestParams) (*htt
 		Host:   params.ServerName,
 	}, params.Path.FullPath()...)
 	reqURL.RawQuery = params.Query.Encode()
-	var reqJSON json.RawMessage
+	var reqJSON jsontext.Value
 	var reqBody io.Reader
 	if params.RequestJSON != nil {
 		var err error
@@ -640,6 +659,9 @@ func (c *Client) compileRequest(ctx context.Context, params RequestParams) (*htt
 		}
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	if params.RequestJSON != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if params.Authenticate {
 		if c.ServerName == "" || c.Key == nil {
 			return nil, mautrix.HTTPError{WrappedError: ErrNotConfiguredForAuth}
@@ -663,11 +685,11 @@ func (c *Client) compileRequest(ctx context.Context, params RequestParams) (*htt
 }
 
 type signableRequest struct {
-	Method      string          `json:"method"`
-	URI         string          `json:"uri"`
-	Origin      string          `json:"origin"`
-	Destination string          `json:"destination"`
-	Content     json.RawMessage `json:"content,omitempty"`
+	Method      string         `json:"method"`
+	URI         string         `json:"uri"`
+	Origin      string         `json:"origin"`
+	Destination string         `json:"destination"`
+	Content     jsontext.Value `json:"content,omitzero"`
 }
 
 func (r *signableRequest) Verify(key id.SigningKey, sig string) error {
