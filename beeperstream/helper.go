@@ -9,7 +9,8 @@ package beeperstream
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -223,6 +224,13 @@ func (h *Helper) handleEvent(ctx context.Context, evt *event.Event) []*event.Eve
 	case event.ToDeviceBeeperStreamSubscribe:
 		h.handleSubscribeEvent(ctx, evt)
 	case event.ToDeviceBeeperStreamUpdate:
+		update := evt.Content.AsBeeperStreamUpdate()
+		h.lock.RLock()
+		sub := h.subscriptions[streamKey{roomID: update.RoomID, eventID: update.EventID}]
+		h.lock.RUnlock()
+		if sub == nil || sub.descriptor.Encryption != nil || evt.Sender != sub.descriptor.UserID {
+			return nil
+		}
 		return expandStreamUpdateEvent(evt)
 	case event.ToDeviceEncrypted:
 		return h.handleEncryptedEvent(ctx, evt)
@@ -310,8 +318,8 @@ func contentFromRawMap(raw map[string]any) (*event.Content, error) {
 	return &event.Content{VeryRaw: veryRaw, Raw: maps.Clone(raw)}, nil
 }
 
-func contentFromRawJSON(veryRaw json.RawMessage) (*event.Content, error) {
-	content := &event.Content{VeryRaw: append(json.RawMessage(nil), veryRaw...)}
+func contentFromRawJSON(veryRaw jsontext.Value) (*event.Content, error) {
+	content := &event.Content{VeryRaw: append(jsontext.Value(nil), veryRaw...)}
 	if len(content.VeryRaw) == 0 {
 		content.VeryRaw = []byte("{}")
 	}
@@ -324,15 +332,11 @@ func contentFromRawJSON(veryRaw json.RawMessage) (*event.Content, error) {
 	return content, nil
 }
 
-func marshalContent(content *event.Content) (json.RawMessage, error) {
+func marshalContent(content *event.Content) (jsontext.Value, error) {
 	if content == nil {
-		return json.RawMessage(`{}`), nil
+		return jsontext.Value(`{}`), nil
 	}
-	raw, err := content.MarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	return append(json.RawMessage(nil), raw...), nil
+	return json.Marshal(content)
 }
 
 func normalizeUpdateContent(roomID id.RoomID, eventID id.EventID, content map[string]any) (*event.Content, error) {
@@ -340,6 +344,9 @@ func normalizeUpdateContent(roomID id.RoomID, eventID id.EventID, content map[st
 		return nil, fmt.Errorf("missing beeper stream identifiers")
 	}
 	raw := maps.Clone(content)
+	if raw == nil {
+		raw = make(map[string]any)
+	}
 	if _, ok := raw["room_id"]; ok {
 		return nil, fmt.Errorf("beeper stream payload may not override room_id")
 	} else if _, ok := raw["event_id"]; ok {

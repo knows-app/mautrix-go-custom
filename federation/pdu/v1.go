@@ -4,8 +4,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//go:build goexperiment.jsonv2 || go1.27
-
 package pdu
 
 import (
@@ -70,7 +68,8 @@ type RoomV1PDU struct {
 	Sender         id.UserID                      `json:"sender"`
 	Signatures     map[string]map[id.KeyID]string `json:"signatures,omitzero"`
 	StateKey       *string                        `json:"state_key,omitzero"`
-	Sticky         jsontext.Value                 `json:"msc4354_sticky,omitzero"`
+	Sticky         jsontext.Value                 `json:"sticky,omitzero"`
+	UnstableSticky jsontext.Value                 `json:"msc4354_sticky,omitzero"`
 	Type           string                         `json:"type"`
 	Unsigned       jsontext.Value                 `json:"unsigned,omitzero"`
 
@@ -102,6 +101,7 @@ func (pdu *RoomV1PDU) Redact(roomVersion id.RoomVersion) *RoomV1PDU {
 	pdu.Unknown = nil
 	pdu.Unsigned = nil
 	pdu.Sticky = nil
+	pdu.UnstableSticky = nil
 	pdu.Redacts = nil
 	pdu.Content = RedactContent(pdu.Type, pdu.Content, roomVersion)
 	return pdu
@@ -254,6 +254,12 @@ func (pdu *RoomV1PDU) ToClientEvent(roomVersion id.RoomVersion) (*event.Event, e
 		err = json.Unmarshal(pdu.Sticky, &evt.Sticky)
 		if err != nil {
 			return nil, fmt.Errorf("failed to unmarshal sticky flag: %w", err)
+		}
+	}
+	if len(pdu.UnstableSticky) > 0 {
+		err = json.Unmarshal(pdu.UnstableSticky, &evt.UnstableSticky)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unmarshal unstable sticky flag: %w", err)
 		}
 	}
 	return evt, nil

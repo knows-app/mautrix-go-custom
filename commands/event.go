@@ -8,13 +8,15 @@ package commands
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 
 	"github.com/rs/zerolog"
 
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/event/cmdschema"
 	"maunium.net/go/mautrix/format"
 	"maunium.net/go/mautrix/id"
 )
@@ -36,7 +38,7 @@ type Event[MetaType any] struct {
 	// RawArgs is the same as args, but without the splitting by whitespace.
 	RawArgs string
 
-	StructuredArgs json.RawMessage
+	StructuredArgs jsontext.Value
 
 	Ctx     context.Context
 	Log     *zerolog.Logger
@@ -87,7 +89,7 @@ func (proc *Processor[MetaType]) ParseEvent(ctx context.Context, evt *event.Even
 	return RawTextToEvent[MetaType](ctx, evt, text)
 }
 
-func StructuredCommandToEvent[MetaType any](ctx context.Context, evt *event.Event, content *event.MSC4391BotCommandInput) *Event[MetaType] {
+func StructuredCommandToEvent[MetaType any](ctx context.Context, evt *event.Event, content *cmdschema.Input) *Event[MetaType] {
 	commandParts := strings.Split(content.Command, " ")
 	return &Event[MetaType]{
 		Event: evt,

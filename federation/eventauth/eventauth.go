@@ -4,13 +4,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//go:build goexperiment.jsonv2 || go1.27
-
 package eventauth
 
 import (
-	"encoding/json"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -73,6 +71,9 @@ var (
 	ErrMismatchingRoomIDInAuthEvent = AuthFailError{Index: "3.4", Message: "auth event room ID does not match event room ID"}
 
 	ErrFederationDisabled = AuthFailError{Index: "4", Message: "federation is disabled for this room"}
+
+	ErrAliasesWithoutStateKey  = AuthFailError{Index: "4.1", Message: "m.room.aliases event has no state key"}
+	ErrAliasesStateKeyMismatch = AuthFailError{Index: "4.2", Message: "m.room.aliases state key doesn't match sender server"}
 
 	ErrMemberNotState                  = AuthFailError{Index: "5.1", Message: "m.room.member event is not a state event"}
 	ErrNotSignedByAuthoriser           = AuthFailError{Index: "5.2", Message: "m.room.member event is not signed by server of join_authorised_via_users_server"}
@@ -145,7 +146,7 @@ func Authorize(
 			return fmt.Errorf("%w (%d)", ErrInvalidRoomIDLength, len(evt.RoomID))
 		} else if createEvts, err := getEvents([]id.EventID{id.EventID("$" + evt.RoomID[1:])}); err != nil {
 			return fmt.Errorf("%w: %w", ErrFailedToGetCreateEvent, err)
-		} else if len(createEvts) != 1 {
+		} else if len(createEvts) != 1 || createEvts[0] == nil {
 			return fmt.Errorf("%w (%s)", ErrCreateEventNotFound, evt.RoomID)
 		} else if isRejected(createEvts[0]) {
 			return ErrRejectedCreateEvent
@@ -222,6 +223,14 @@ func Authorize(
 		// 4. If the content of the m.room.create event in the room state has the property m.federate set to false,
 		//    and the sender domain of the event does not match the sender domain of the create event, reject.
 		return ErrFederationDisabled
+	}
+	if evt.Type == event.StateAliases.Type && roomVersion.SpecialCasedAliasesAuth() {
+		if evt.StateKey == nil {
+			return ErrAliasesWithoutStateKey
+		} else if *evt.StateKey != evt.Sender.Homeserver() {
+			return ErrAliasesStateKeyMismatch
+		}
+		return nil
 	}
 	if evt.Type == event.StateMember.Type {
 		// 5. If type is m.room.member:
@@ -673,12 +682,14 @@ func authorizePowerLevels(roomVersion id.RoomVersion, evt, createEvt *pdu.PDU, a
 	); err != nil {
 		return err
 	}
-	if err := allowPowerChangeMap(
-		roomVersion, *senderPLPtr, "notifications", "",
-		gjson.GetBytes(oldPL.Content, "notifications"),
-		gjson.GetBytes(evt.Content, "notifications"),
-	); err != nil {
-		return err
+	if roomVersion.NotificationsPowerLevels() {
+		if err := allowPowerChangeMap(
+			roomVersion, *senderPLPtr, "notifications", "",
+			gjson.GetBytes(oldPL.Content, "notifications"),
+			gjson.GetBytes(evt.Content, "notifications"),
+		); err != nil {
+			return err
+		}
 	}
 	if err := allowPowerChangeMap(
 		roomVersion, *senderPLPtr, "users", evt.Sender.String(),
@@ -697,7 +708,7 @@ func allowPowerChangeMap(roomVersion id.RoomVersion, maxVal int, path, ownID str
 		if err == nil && ownID != "" && key.Str != ownID {
 			parsedOldVal := parseIntWithVersion(roomVersion, value)
 			parsedNewVal := parseIntWithVersion(roomVersion, newVal)
-			if *parsedOldVal >= maxVal && *parsedOldVal != *parsedNewVal {
+			if parsedOldVal != nil && *parsedOldVal >= maxVal && (parsedNewVal == nil || *parsedOldVal != *parsedNewVal) {
 				err = fmt.Errorf("%w: can't change users.%s from %s to %s with sender level %d", ErrInvalidUserPowerChange, key.Str, stringifyForError(value), stringifyForError(newVal), maxVal)
 			}
 		}

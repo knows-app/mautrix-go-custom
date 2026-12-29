@@ -8,7 +8,8 @@ package commands
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"html"
 	"net/url"
@@ -48,10 +49,12 @@ var CommandRelogin = &FullHandler{
 	RequiresLoginPermission: true,
 }
 
-func formatFlowsReply(flows []bridgev2.LoginFlow) string {
+func formatFlowsReply(flows []bridgev2.LoginFlow, isRelogin bool) string {
 	var buf strings.Builder
 	for _, flow := range flows {
-		_, _ = fmt.Fprintf(&buf, "* `%s` - %s\n", flow.ID, flow.Description)
+		if !flow.ReloginOnly || isRelogin {
+			_, _ = fmt.Fprintf(&buf, "* `%s` - %s\n", flow.ID, flow.Description)
+		}
 	}
 	return buf.String()
 }
@@ -64,7 +67,7 @@ func fnLogin(ce *Event) {
 			return
 		}
 		reauth = ce.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(ce.Args[0]))
-		if reauth == nil {
+		if reauth == nil || reauth.UserMXID != ce.User.MXID {
 			ce.Reply("Login `%s` not found", ce.Args[0])
 			return
 		}
@@ -93,22 +96,22 @@ func fnLogin(ce *Event) {
 		inputFlowID := strings.ToLower(ce.Args[0])
 		ce.Args = ce.Args[1:]
 		for _, flow := range flows {
-			if flow.ID == inputFlowID {
+			if flow.ID == inputFlowID && (!flow.ReloginOnly || reauth != nil) {
 				chosenFlowID = flow.ID
 				break
 			}
 		}
 		if chosenFlowID == "" {
-			ce.Reply("Invalid login flow `%s`. Available options:\n\n%s", inputFlowID, formatFlowsReply(flows))
+			ce.Reply("Invalid login flow `%s`. Available options:\n\n%s", inputFlowID, formatFlowsReply(flows, reauth != nil))
 			return
 		}
 	} else if len(flows) == 1 {
 		chosenFlowID = flows[0].ID
 	} else {
 		if reauth != nil {
-			ce.Reply("Please specify a login flow, e.g. `relogin %s %s`.\n\n%s", reauth.ID, flows[0].ID, formatFlowsReply(flows))
+			ce.Reply("Please specify a login flow, e.g. `relogin %s %s`.\n\n%s", reauth.ID, flows[0].ID, formatFlowsReply(flows, reauth != nil))
 		} else {
-			ce.Reply("Please specify a login flow, e.g. `login %s`.\n\n%s", flows[0].ID, formatFlowsReply(flows))
+			ce.Reply("Please specify a login flow, e.g. `login %s`.\n\n%s", flows[0].ID, formatFlowsReply(flows, reauth != nil))
 		}
 		return
 	}
@@ -222,11 +225,19 @@ type userInputLoginCommandState struct {
 func (uilcs *userInputLoginCommandState) promptNext(ce *Event) {
 	field := uilcs.RemainingFields[0]
 	parts := []string{fmt.Sprintf("Please enter your %s", field.Name)}
-	if field.Description != "" {
-		parts = append(parts, field.Description)
+	if field.Description.Text != "" {
+		parts = append(parts, field.Description.Text)
 	}
 	if len(field.Options) > 0 {
-		parts = append(parts, fmt.Sprintf("Options: `%s`", strings.Join(field.Options, "`, `")))
+		opts := make([]string, len(field.Options))
+		for i, opt := range field.Options {
+			if opt.Label.Text == "" || opt.Label.Text == opt.Value {
+				opts[i] = fmt.Sprintf("`%s`", opt.Value)
+			} else {
+				opts[i] = fmt.Sprintf("`%s` (%s)", opt.Value, opt.Label.Text)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("Options: %s", strings.Join(opts, ", ")))
 	}
 	if field.Optional {
 		parts = append(parts, "Enter `skip` to skip this field")
@@ -404,7 +415,7 @@ type cookieLoginCommandState struct {
 func (clcs *cookieLoginCommandState) prompt(ce *Event) {
 	var suffix string
 	if clcs.Data.JSRequired {
-		suffix = "\n\nNote: This login step requires executing additional JS manually. Choosing another login method is recommended."
+		suffix = "\n\nNote: This login step requires executing additional JS manually. Choosing another login method or using mautrix-manager is recommended."
 	}
 	ce.Reply("Login URL: <%s>%s", clcs.Data.URL, suffix)
 	StoreCommandState(ce.User, &CommandState{
@@ -542,7 +553,7 @@ type webauthnLoginCommandState struct {
 const webauthnSnippet = "Run the following JS on <%s>:\n\n```js\nconsole.log((await navigator.credentials.get({\n  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(%s)\n})).toJSON())\n```\n\nThen paste the resulting JSON object here."
 
 func (wlcs *webauthnLoginCommandState) prompt(ce *Event, params *bridgev2.LoginWebAuthnParams) {
-	marshaledPubKey, _ := json.MarshalIndent(params.PublicKey, "", "    ")
+	marshaledPubKey, _ := json.Marshal(params.PublicKey, jsontext.WithIndent("    "))
 	ce.Reply(webauthnSnippet, params.URL, marshaledPubKey)
 	StoreCommandState(ce.User, &CommandState{
 		Next:   MinimalCommandHandlerFunc(wlcs.submit),
@@ -554,7 +565,7 @@ func (wlcs *webauthnLoginCommandState) prompt(ce *Event, params *bridgev2.LoginW
 
 func (wlcs *webauthnLoginCommandState) submit(ce *Event) {
 	rawArgBytes := []byte(strings.TrimSpace(ce.RawArgs))
-	if !json.Valid(rawArgBytes) {
+	if !jsontext.Value(rawArgBytes).IsValid() {
 		ce.Reply("Input is not valid JSON")
 		return
 	}
@@ -569,8 +580,8 @@ func (wlcs *webauthnLoginCommandState) submit(ce *Event) {
 
 func doLoginStep(ce *Event, login bridgev2.LoginProcess, step *bridgev2.LoginStep, override *bridgev2.UserLogin) {
 	ce.Log.Debug().Object("next_step", step).Msg("Got next login step")
-	if step.Instructions != "" {
-		ce.Reply(step.Instructions)
+	if step.Instructions.Text != "" {
+		ce.Reply(step.Instructions.Text)
 	}
 
 	switch step.Type {

@@ -181,11 +181,15 @@ func (br *Bridge) RunOnce(ctx context.Context, loginID networkid.UserLoginID, pa
 	}
 }
 
+func (br *Bridge) SetBackgroundCtx(ctx context.Context) {
+	br.BackgroundCtx, br.cancelBackgroundCtx = context.WithCancel(ctx)
+}
+
 func (br *Bridge) StartConnectors(ctx context.Context) error {
 	br.Log.Info().Msg("Starting bridge")
 	br.stopping.Store(false)
 	if br.BackgroundCtx == nil || br.BackgroundCtx.Err() != nil {
-		br.BackgroundCtx, br.cancelBackgroundCtx = context.WithCancel(context.Background())
+		br.SetBackgroundCtx(context.Background())
 		br.BackgroundCtx = br.Log.WithContext(br.BackgroundCtx)
 	}
 
@@ -205,6 +209,11 @@ func (br *Bridge) StartConnectors(ctx context.Context) error {
 		br.didSplitPortals = didSplitPortals
 		if postMigrate != nil {
 			defer postMigrate()
+		}
+	}
+	if br.Config.Proxy.IsConfigured() {
+		if _, ok := br.Network.(ProxyingNetwork); !ok {
+			return ErrProxyNotSupported
 		}
 	}
 	br.Log.Info().Msg("Starting Matrix connector")
@@ -241,6 +250,9 @@ func (br *Bridge) PostStart(ctx context.Context) {
 		br.ResendBridgeInfo(ctx, doResendBridgeInfo, doResendCapabilities)
 	}
 	br.DB.KV.Set(ctx, database.KeyBridgeInfoVersion, fmt.Sprintf("%d,%d", expectedBridgeInfoVer, expectedCapVer))
+	if !doResendBridgeInfo && br.DB.KV.Get(ctx, database.KeySpaceBridgeInfoSent) != "true" {
+		br.resendSpaceBridgeInfo(ctx)
+	}
 }
 
 func (br *Bridge) GetBeeperStreamPublisher() BeeperStreamPublisher {
@@ -304,6 +316,9 @@ func (br *Bridge) ResendBridgeInfo(ctx context.Context, resendInfo, resendCaps b
 		Bool("capabilities", resendCaps).
 		Bool("info", resendInfo).
 		Msg("Resent bridge info to all portals")
+	if resendInfo {
+		br.resendSpaceBridgeInfo(ctx)
+	}
 }
 
 func (br *Bridge) MigrateToSplitPortals(ctx context.Context) (bool, func(), error) {
@@ -455,6 +470,7 @@ func (br *Bridge) StartLoginsForUsers(ctx context.Context, users []*User) {
 		br.SendGlobalBridgeState(ctx, status.BridgeState{StateEvent: status.StateUnconfigured})
 	}
 	if !br.Background {
+		br.stopBackfillQueue.Clear()
 		go br.RunBackfillQueue()
 	}
 

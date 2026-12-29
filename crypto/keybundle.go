@@ -8,7 +8,7 @@ package crypto
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"time"
@@ -56,7 +56,7 @@ func (mach *OlmMachine) DownloadRoomKeyBundle(ctx context.Context, content *even
 	}
 	var bundle RoomKeyBundle
 	stream := content.File.DecryptStream(resp.Body)
-	err = json.NewDecoder(stream).Decode(&bundle)
+	err = json.UnmarshalRead(stream, &bundle)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode room key bundle: %w", err)
 	}
@@ -143,9 +143,15 @@ func (mach *OlmMachine) ImportRoomKeyFromBundle(
 
 func (mach *OlmMachine) ImportRoomKeyBundle(ctx context.Context, evt *DecryptedOlmEvent, bundle *RoomKeyBundle) {
 	for _, withheld := range bundle.Withheld {
+		if withheld == nil {
+			continue
+		}
 		mach.HandleRoomKeyWithheld(ctx, withheld)
 	}
 	for _, sess := range bundle.RoomKeys {
+		if sess == nil {
+			continue
+		}
 		_, err := mach.ImportRoomKeyFromBundle(ctx, evt, sess)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Stringer("session_id", sess.SessionID).
